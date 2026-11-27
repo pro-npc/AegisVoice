@@ -7,7 +7,9 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
+import android.media.AudioRecordingConfiguration
 import android.media.MediaRecorder
 import android.os.Build
 import android.os.IBinder
@@ -198,6 +200,25 @@ class VoiceGuardService : Service() {
             var rec: AudioRecord? = null
             var guardVad: Vad? = null
             var asrStream: OnlineStream? = null
+            val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val micYielded = AtomicBoolean(false)
+            @Volatile var ownSessionId = -1
+
+            fun isOtherAudioActive(configs: List<AudioRecordingConfiguration>): Boolean {
+                val mode = audioManager.mode
+                if (mode == AudioManager.MODE_IN_CALL ||
+                    mode == AudioManager.MODE_IN_COMMUNICATION ||
+                    mode == AudioManager.MODE_RINGTONE
+                ) return true
+                return configs.any { it.clientAudioSessionId != ownSessionId }
+            }
+
+            val recordingCallback = object : AudioManager.AudioRecordingCallback() {
+                override fun onRecordingConfigChanged(configs: MutableList<AudioRecordingConfiguration>?) {
+                    val active = configs ?: emptyList()
+                    micYielded.set(isOtherAudioActive(active))
+                }
+            }
 
             try {
                 _state.update { it.copy(isRunning = true, statusText = "Initializing models...") }
@@ -208,47 +229,103 @@ class VoiceGuardService : Service() {
                     minSpeechDuration = 0.15f
                 )
                 recognizer = ModelManager.createOnlineRecognizer(this@VoiceGuardService)
+                audioManager.registerAudioRecordingCallback(recordingCallback, null)
 
                 val ringBuffer = AudioRingBuffer(48000) // 3.0s at 16kHz
-                rec = createAudioRecord() ?: run {
-                    _state.update { it.copy(isRunning = false, statusText = "Microphone unavailable") }
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                    stopSelf()
-                    return@launch
-                }
-
                 val chunkSize = 1600 // 100ms
                 val floatChunk = FloatArray(chunkSize)
                 val shortChunk = ShortArray(chunkSize)
-                val isFloat = rec.audioFormat == AudioFormat.ENCODING_PCM_FLOAT
+                var isFloat = true
                 var speechHangoverFrames = 0
                 var wasSpeakingTts = false
                 val vadBuf = FloatArray(512)
                 var vadCarry = FloatArray(0)
 
                 asrStream = recognizer!!.createStream()
-                rec.startRecording()
+
+                fun openMicIfNeeded(): Boolean {
+                    if (rec != null) return true
+                    val created = createAudioRecord() ?: return false
+                    rec = created
+                    ownSessionId = created.audioSessionId
+                    isFloat = created.audioFormat == AudioFormat.ENCODING_PCM_FLOAT
+                    created.startRecording()
+                    return true
+                }
+
+                fun releaseMic() {
+                    ownSessionId = -1
+                    try { rec?.stop() } catch (_: Exception) {}
+                    try { rec?.release() } catch (_: Exception) {}
+                    rec = null
+                }
+
+                micYielded.set(isOtherAudioActive(audioManager.activeRecordingConfigurations))
+                if (!micYielded.get() && !openMicIfNeeded()) {
+                    _state.update { it.copy(isRunning = false, statusText = "Microphone unavailable") }
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                    return@launch
+                }
 
                 val wakeName = settingsStore.settings.value.wakePhraseList().firstOrNull() ?: "Arise"
                 _state.update {
                     it.copy(
                         isRunning = true,
                         isListeningForCommand = false,
-                        statusText = "Listening ($wakeName)"
+                        statusText = if (micYielded.get()) "Paused (mic in use by another app)" else "Listening ($wakeName)"
                     )
                 }
 
                 while (isActive) {
+                    // Yield mic cleanly if a call or another recording app (Camera, WhatsApp, etc.) is active
+                    if (isOtherAudioActive(audioManager.activeRecordingConfigurations)) {
+                        micYielded.set(true)
+                    } else if (micYielded.get()) {
+                        micYielded.set(false)
+                    }
+
+                    if (micYielded.get()) {
+                        if (rec != null) {
+                            releaseMic()
+                            ringBuffer.clear()
+                            guardVad.reset()
+                            recognizer!!.reset(asrStream)
+                            vadCarry = FloatArray(0)
+                            speechHangoverFrames = 0
+                            _state.update {
+                                it.copy(
+                                    isSpeechActive = false,
+                                    liveTranscript = "",
+                                    statusText = "Paused (mic in use by another app)"
+                                )
+                            }
+                            updateNotification("Paused — another app is using mic")
+                        }
+                        delay(400L)
+                        continue
+                    } else if (rec == null) {
+                        delay(300L)
+                        if (!openMicIfNeeded()) {
+                            delay(500L)
+                            continue
+                        }
+                        val w = settingsStore.settings.value.wakePhraseList().firstOrNull() ?: "Arise"
+                        _state.update { it.copy(statusText = "Listening ($w)") }
+                        updateNotification("Listening ($w)...")
+                    }
+
                     if (reloadRequested.getAndSet(false)) {
                         pipeline.reloadCache()
                         val w = settingsStore.settings.value.wakePhraseList().firstOrNull() ?: "Arise"
                         _state.update { it.copy(statusText = "Listening ($w)") }
                     }
 
+                    val activeRec = rec ?: continue
                     val read = if (isFloat) {
-                        rec.read(floatChunk, 0, chunkSize, AudioRecord.READ_BLOCKING)
+                        activeRec.read(floatChunk, 0, chunkSize, AudioRecord.READ_BLOCKING)
                     } else {
-                        rec.read(shortChunk, 0, chunkSize, AudioRecord.READ_BLOCKING)
+                        activeRec.read(shortChunk, 0, chunkSize, AudioRecord.READ_BLOCKING)
                     }
                     if (read <= 0) continue
 
@@ -326,7 +403,7 @@ class VoiceGuardService : Service() {
                             initialTranscript = partialText,
                             asrStream = asrStream,
                             ringBuffer = ringBuffer,
-                            rec = rec,
+                            rec = activeRec,
                             isFloat = isFloat
                         )
                         asr.reset(asrStream)
@@ -351,6 +428,7 @@ class VoiceGuardService : Service() {
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
             } finally {
+                try { audioManager.unregisterAudioRecordingCallback(recordingCallback) } catch (_: Exception) {}
                 try { rec?.stop() } catch (_: Exception) {}
                 try { rec?.release() } catch (_: Exception) {}
                 try { asrStream?.release() } catch (_: Exception) {}
