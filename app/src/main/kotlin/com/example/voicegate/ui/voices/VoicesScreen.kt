@@ -77,7 +77,7 @@ fun VoicesScreen(
                     )
                     Spacer(Modifier.height(8.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                        listOf(0.48f to "Fast", 0.54f to "Balanced", 0.62f to "Strict").forEach { (valThresh, label) ->
+                        listOf(0.56f to "Fast", 0.62f to "Balanced", 0.68f to "Strict").forEach { (valThresh, label) ->
                             val selected = kotlin.math.abs(settings.ownerThreshold - valThresh) < 0.02f
                             FilterChip(
                                 selected = selected,
@@ -88,7 +88,7 @@ fun VoicesScreen(
                         }
                     }
                     Text(
-                        "#1 has highest priority when two users speak. Balanced (0.54) is recommended.",
+                        "#1 has highest priority when two users speak. Balanced (0.62) with multi-prototype matching is recommended.",
                         color = Color(0xFF94A3B8),
                         fontSize = 11.sp
                     )

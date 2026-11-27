@@ -88,4 +88,52 @@ class DecisionAndCommandTest {
         assertFalse(AppUpdater.isNewerVersion("1.0.3", "1.0.3"))
         assertFalse(AppUpdater.isNewerVersion("1.0.2", "1.0.3"))
     }
+
+    @Test
+    fun `multi-prototype and multi-window fusion boosts genuine tone cluster while rejecting impostor`() {
+        // Owner has two distinct enrollment tone clusters (normal vs firm)
+        val normalProto = DecisionEngine.l2Normalize(floatArrayOf(1f, 0f, 0f, 0f))
+        val firmProto = DecisionEngine.l2Normalize(floatArrayOf(0.55f, 0.835f, 0f, 0f))
+        val centroid = DecisionEngine.l2Normalize(floatArrayOf(
+            (normalProto[0] + firmProto[0]) / 2f,
+            (normalProto[1] + firmProto[1]) / 2f,
+            0f,
+            0f
+        ))
+
+        val centroids = mapOf(1 to centroid)
+        val prototypes = mapOf(1 to listOf(normalProto, firmProto))
+        val speakers = mapOf(1 to SpeakerInfo("Ankush", isOwner = true, priority = 1))
+
+        // Test utterance in firm tone + one noisy trailing window
+        val cleanFirmWin = DecisionEngine.l2Normalize(floatArrayOf(0.50f, 0.86f, 0.1f, 0f))
+        val noisyWin = DecisionEngine.l2Normalize(floatArrayOf(0.3f, 0.4f, 0.86f, 0f))
+        val meanEmb = DecisionEngine.l2Normalize(floatArrayOf(
+            cleanFirmWin[0] * 0.7f + noisyWin[0] * 0.3f,
+            cleanFirmWin[1] * 0.7f + noisyWin[1] * 0.3f,
+            cleanFirmWin[2] * 0.7f + noisyWin[2] * 0.3f,
+            0f
+        ))
+
+        val ownerRes = DecisionEngine.decideAdvanced(
+            meanEmbedding = meanEmb,
+            windowEmbeddings = listOf(cleanFirmWin, noisyWin),
+            centroids = centroids,
+            prototypes = prototypes,
+            speakers = speakers
+        )
+        assertEquals(DecisionEngine.Decision.OWNER, ownerRes.decision)
+        assertTrue(ownerRes.score >= 0.62f)
+
+        // Impostor remains rejected
+        val impostor = DecisionEngine.l2Normalize(floatArrayOf(0f, 0f, 0.7f, 0.7f))
+        val impRes = DecisionEngine.decideAdvanced(
+            meanEmbedding = impostor,
+            windowEmbeddings = listOf(impostor),
+            centroids = centroids,
+            prototypes = prototypes,
+            speakers = speakers
+        )
+        assertEquals(DecisionEngine.Decision.UNKNOWN, impRes.decision)
+    }
 }

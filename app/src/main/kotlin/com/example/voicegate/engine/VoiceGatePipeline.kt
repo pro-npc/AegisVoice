@@ -37,9 +37,11 @@ class VoiceGatePipeline private constructor(
     @Volatile
     private var initialized = false
 
-    // In-memory cache of centroids and speaker metadata for fast identify()
+    // In-memory cache of centroids, prototype embeddings, and speaker metadata for fast identify()
     @Volatile
     private var cachedCentroids: Map<Int, FloatArray>? = null
+    @Volatile
+    private var cachedPrototypes: Map<Int, List<FloatArray>>? = null
     @Volatile
     private var cachedSpeakers: Map<Int, SpeakerInfo>? = null
 
@@ -59,8 +61,14 @@ class VoiceGatePipeline private constructor(
         val speakers = db.speakerDao().getAll()
 
         val centroids = HashMap<Int, FloatArray>(centroidEntities.size)
+        val protos = HashMap<Int, List<FloatArray>>(centroidEntities.size)
         for (c in centroidEntities) {
             centroids[c.speakerId] = DecisionEngine.bytesToFloatArray(c.centroid)
+            val allEmbs = db.embeddingDao().getBySpeaker(c.speakerId)
+                .map { DecisionEngine.l2Normalize(DecisionEngine.bytesToFloatArray(it.vector)) }
+            if (allEmbs.isNotEmpty()) {
+                protos[c.speakerId] = allEmbs
+            }
         }
 
         val speakerInfoMap = HashMap<Int, SpeakerInfo>(speakers.size)
@@ -77,6 +85,7 @@ class VoiceGatePipeline private constructor(
         }
 
         cachedCentroids = centroids
+        cachedPrototypes = protos
         cachedSpeakers = speakerInfoMap
     }
 
@@ -103,8 +112,8 @@ class VoiceGatePipeline private constructor(
                     return@withLock EnrollResult(false, "No speech detected.")
                 }
 
-                val speech = concatenate(segments)
-                val speechSeconds = speech.size / 16000f
+                val rawSpeech = concatenate(segments)
+                val speechSeconds = rawSpeech.size / 16000f
 
                 if (speechSeconds < 3f) {
                     return@withLock EnrollResult(
@@ -113,12 +122,15 @@ class VoiceGatePipeline private constructor(
                     )
                 }
 
-                if (isClipped(speech)) {
+                if (isClipped(rawSpeech)) {
                     return@withLock EnrollResult(
                         false,
                         "Audio is heavily clipped. Please hold the mic slightly farther away."
                     )
                 }
+
+                // Gentle RMS gain normalization so close & arm's-length speech match cleanly
+                val speech = normalizeGain(rawSpeech)
 
                 val warning = if (speechSeconds < 10f) {
                     "Warning: Only ${String.format("%.1f", speechSeconds)}s of speech. "
@@ -238,11 +250,11 @@ class VoiceGatePipeline private constructor(
                     return@withLock DecisionEngine.Result("Unknown", false, 0f, 0f, DecisionEngine.Decision.UNKNOWN)
                 }
 
-                val speech = concatenate(segments)
-                val speechSeconds = speech.size / 16000f
+                val rawSpeech = concatenate(segments)
+                val speechSeconds = rawSpeech.size / 16000f
 
                 // Fail-closed: require at least 0.5s of speech and non-clipped audio
-                if (speechSeconds < 0.5f || isClipped(speech)) {
+                if (speechSeconds < 0.5f || isClipped(rawSpeech)) {
                     val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
                     return@withLock DecisionEngine.Result(
                         "Unknown", false, 0f, 0f, DecisionEngine.Decision.UNKNOWN,
@@ -250,28 +262,47 @@ class VoiceGatePipeline private constructor(
                     )
                 }
 
-                // 2. Extract windowed embeddings (matches 3s enrollment domain) or full speech if < 3s
-                val windowSamples = 3 * 16000
-                val stepSamples = (1.5 * 16000).toInt()
-                val emb = if (speech.size >= windowSamples) {
-                    val windowEmbs = mutableListOf<FloatArray>()
+                val speech = normalizeGain(rawSpeech)
+
+                // 2. Multi-scale energy-weighted windowing (2.0s windows, 1.0s step + full clip)
+                val windowSamples = 2 * 16000
+                val stepSamples = 1 * 16000
+                val windowEmbs = mutableListOf<FloatArray>()
+                val windowWeights = mutableListOf<Float>()
+
+                if (speech.size >= windowSamples) {
                     var idx = 0
                     while (idx + windowSamples <= speech.size) {
                         val chunk = speech.copyOfRange(idx, idx + windowSamples)
-                        windowEmbs.add(DecisionEngine.l2Normalize(extractEmbedding(chunk)))
+                        val rms = computeRms(chunk)
+                        if (rms > 0.005f) {
+                            windowEmbs.add(DecisionEngine.l2Normalize(extractEmbedding(chunk)))
+                            windowWeights.add(rms)
+                        }
                         idx += stepSamples
                     }
-                    DecisionEngine.l2Normalize(computeMean(windowEmbs))
-                } else {
-                    DecisionEngine.l2Normalize(extractEmbedding(speech))
+                }
+                if (windowEmbs.isEmpty()) {
+                    windowEmbs.add(DecisionEngine.l2Normalize(extractEmbedding(speech)))
+                    windowWeights.add(1.0f)
                 }
 
-                // 3. Score against cached centroids
+                val emb = DecisionEngine.l2Normalize(computeWeightedMean(windowEmbs, windowWeights))
+
+                // 3. Score against cached centroids + multi-prototype clusters
                 val centroids = cachedCentroids ?: emptyMap()
+                val prototypes = cachedPrototypes ?: emptyMap()
                 val speakerInfoMap = cachedSpeakers ?: emptyMap()
 
-                // 4. Decide
-                val res = DecisionEngine.decide(emb, centroids, speakerInfoMap, tOwner = ownerThreshold)
+                // 4. Decide with multi-prototype + multi-window fusion
+                val res = DecisionEngine.decideAdvanced(
+                    meanEmbedding = emb,
+                    windowEmbeddings = windowEmbs,
+                    centroids = centroids,
+                    prototypes = prototypes,
+                    speakers = speakerInfoMap,
+                    tOwner = ownerThreshold
+                )
 
                 // 5. Drift-guarded adaptive update for high-confidence OWNER matches
                 if (res.decision == DecisionEngine.Decision.OWNER &&
@@ -396,6 +427,39 @@ class VoiceGatePipeline private constructor(
         stream.acceptWaveform(samples, 16000)
         stream.inputFinished()
         return extractor.compute(stream)
+    }
+
+    private fun computeRms(samples: FloatArray): Float {
+        if (samples.isEmpty()) return 0f
+        var sumSq = 0.0
+        for (s in samples) sumSq += s * s
+        return sqrt((sumSq / samples.size).toFloat())
+    }
+
+    /**
+     * Gentle RMS gain normalization to target 0.08f (clamped 1x..5x so pure silence/noise isn't over-amplified).
+     */
+    private fun normalizeGain(samples: FloatArray): FloatArray {
+        val rms = computeRms(samples)
+        if (rms < 0.002f) return samples
+        val gain = (0.08f / rms).coerceIn(1.0f, 5.0f)
+        if (gain <= 1.05f) return samples
+        return FloatArray(samples.size) { (samples[it] * gain).coerceIn(-0.98f, 0.98f) }
+    }
+
+    private fun computeWeightedMean(vectors: List<FloatArray>, weights: List<Float>): FloatArray {
+        val dim = vectors[0].size
+        val mean = FloatArray(dim)
+        var totalWeight = 0f
+        for (idx in vectors.indices) {
+            val w = weights[idx]
+            totalWeight += w
+            val v = vectors[idx]
+            for (i in mean.indices) mean[i] += v[i] * w
+        }
+        val inv = if (totalWeight > 0f) 1f / totalWeight else 1f / vectors.size
+        for (i in mean.indices) mean[i] *= inv
+        return mean
     }
 
     private fun removeDcOffsetCopy(samples: FloatArray): FloatArray {

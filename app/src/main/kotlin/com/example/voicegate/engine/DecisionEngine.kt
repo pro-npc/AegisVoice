@@ -5,16 +5,18 @@ import java.nio.ByteOrder
 import kotlin.math.sqrt
 
 /**
- * Fail-closed speaker decision logic with User Hierarchy tie-breaking.
- * When multiple enrolled speakers score above their threshold within [M_MARGIN],
- * the speaker higher in the hierarchy (lower [SpeakerInfo.priority]) wins.
+ * Advanced fail-closed speaker decision engine:
+ * - Multi-prototype Top-K scoring (handles tone/distance variations without lowering thresholds)
+ * - Multi-window fusion (protects against noisy/trailing frames in an utterance)
+ * - User Hierarchy tie-breaking (prioritizes lower [SpeakerInfo.priority] within [M_MARGIN])
  */
 object DecisionEngine {
 
-    private const val T_OWNER = 0.54f
-    private const val T_KNOWN = 0.46f
-    private const val T_LOW = 0.35f
+    private const val T_OWNER = 0.62f
+    private const val T_KNOWN = 0.54f
+    private const val T_LOW = 0.42f
     private const val M_MARGIN = 0.05f
+    private const val TOP_K_PROTOTYPES = 5
 
     enum class Decision { OWNER, KNOWN, UNCERTAIN, UNKNOWN }
 
@@ -32,9 +34,33 @@ object DecisionEngine {
             get() = if (decision == Decision.OWNER || decision == Decision.KNOWN) speaker else "Unknown"
     }
 
+    /**
+     * Backward-compatible single-embedding entry point.
+     */
     fun decide(
         embedding: FloatArray,
         centroids: Map<Int, FloatArray>,
+        speakers: Map<Int, SpeakerInfo>,
+        tOwner: Float = T_OWNER,
+        tKnown: Float = T_KNOWN
+    ): Result = decideAdvanced(
+        meanEmbedding = embedding,
+        windowEmbeddings = listOf(embedding),
+        centroids = centroids,
+        prototypes = emptyMap(),
+        speakers = speakers,
+        tOwner = tOwner,
+        tKnown = tKnown
+    )
+
+    /**
+     * Multi-prototype + multi-window speaker verification.
+     */
+    fun decideAdvanced(
+        meanEmbedding: FloatArray,
+        windowEmbeddings: List<FloatArray>,
+        centroids: Map<Int, FloatArray>,
+        prototypes: Map<Int, List<FloatArray>>,
         speakers: Map<Int, SpeakerInfo>,
         tOwner: Float = T_OWNER,
         tKnown: Float = T_KNOWN
@@ -43,10 +69,17 @@ object DecisionEngine {
             return Result("Unknown", false, 0f, 0f, Decision.UNKNOWN)
         }
 
-        val normed = l2Normalize(embedding)
+        val normedMean = l2Normalize(meanEmbedding)
+        val normedWindows = if (windowEmbeddings.isEmpty()) {
+            listOf(normedMean)
+        } else {
+            windowEmbeddings.map { l2Normalize(it) }
+        }
 
         val scores = centroids.map { (id, centroid) ->
-            Pair(dot(normed, centroid), id)
+            val spkProtos = prototypes[id]
+            val fused = scoreSpeaker(normedMean, normedWindows, centroid, spkProtos)
+            Pair(fused, id)
         }.sortedByDescending { it.first }
 
         val bestScore = scores[0].first
@@ -77,7 +110,6 @@ object DecisionEngine {
                 return Result(winInfo.name, winInfo.isOwner, winner.first, margin, winDecision, matchedSpeaker = winInfo)
             }
 
-            // Tied below threshold -> fail closed
             return Result(topInfo.name, topInfo.isOwner, bestScore, margin, Decision.UNKNOWN)
         }
 
@@ -94,6 +126,42 @@ object DecisionEngine {
                 else                -> Result(topInfo.name, false, bestScore, margin, Decision.UNKNOWN)
             }
         }
+    }
+
+    /**
+     * Fuses:
+     * 1. Centroid similarity on the energy-weighted mean embedding (45%)
+     * 2. Top-K multi-prototype similarity against all enrollment clusters (35%)
+     * 3. Best clean window similarity against centroid/prototypes (20%)
+     */
+    private fun scoreSpeaker(
+        normedMean: FloatArray,
+        normedWindows: List<FloatArray>,
+        centroid: FloatArray,
+        spkProtos: List<FloatArray>?
+    ): Float {
+        val centroidScore = dot(normedMean, centroid)
+
+        if (spkProtos.isNullOrEmpty()) {
+            val bestWin = normedWindows.maxOf { dot(it, centroid) }
+            return 0.75f * centroidScore + 0.25f * bestWin
+        }
+
+        val protoSimsMean = spkProtos.map { dot(normedMean, it) }.sortedDescending()
+        val k = minOf(TOP_K_PROTOTYPES, protoSimsMean.size)
+        var topKSum = 0f
+        for (i in 0 until k) topKSum += protoSimsMean[i]
+        val topKProtoScore = topKSum / k
+
+        // Best single window against centroid & top-3 prototypes
+        val bestWindowScore = normedWindows.maxOf { win ->
+            val winCent = dot(win, centroid)
+            val winProtoTop = spkProtos.map { dot(win, it) }.sortedDescending()
+                .take(minOf(3, spkProtos.size)).average().toFloat()
+            0.5f * winCent + 0.5f * winProtoTop
+        }
+
+        return 0.45f * centroidScore + 0.35f * topKProtoScore + 0.20f * bestWindowScore
     }
 
     fun l2Normalize(v: FloatArray): FloatArray {
