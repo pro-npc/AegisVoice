@@ -47,7 +47,7 @@ class VoiceGatePipeline private constructor(
         pipelineMutex.withLock {
             if (!initialized) {
                 extractor = ModelManager.createEmbeddingExtractor(context)
-                vad = ModelManager.createVad(context)
+                vad = ModelManager.createVad(context, threshold = 0.30f, minSpeechDuration = 0.15f)
                 refreshCacheLocked()
                 initialized = true
             }
@@ -229,8 +229,11 @@ class VoiceGatePipeline private constructor(
                     refreshCacheLocked()
                 }
 
+                // Remove DC offset so live service audio matches enrollment audio
+                val cleaned = removeDcOffsetCopy(audio)
+
                 // 1. VAD
-                val segments = runVad(audio)
+                val segments = runVad(cleaned)
                 if (segments.isEmpty()) {
                     return@withLock DecisionEngine.Result("Unknown", false, 0f, 0f, DecisionEngine.Decision.UNKNOWN)
                 }
@@ -238,8 +241,8 @@ class VoiceGatePipeline private constructor(
                 val speech = concatenate(segments)
                 val speechSeconds = speech.size / 16000f
 
-                // Fail-closed: require at least 0.8s of speech and non-clipped audio
-                if (speechSeconds < 0.8f || isClipped(speech)) {
+                // Fail-closed: require at least 0.5s of speech and non-clipped audio
+                if (speechSeconds < 0.5f || isClipped(speech)) {
                     val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
                     return@withLock DecisionEngine.Result(
                         "Unknown", false, 0f, 0f, DecisionEngine.Decision.UNKNOWN,
@@ -393,6 +396,15 @@ class VoiceGatePipeline private constructor(
         stream.acceptWaveform(samples, 16000)
         stream.inputFinished()
         return extractor.compute(stream)
+    }
+
+    private fun removeDcOffsetCopy(samples: FloatArray): FloatArray {
+        if (samples.isEmpty()) return samples
+        var sum = 0.0
+        for (s in samples) sum += s
+        val mean = (sum / samples.size).toFloat()
+        if (abs(mean) <= 1e-5f) return samples
+        return FloatArray(samples.size) { samples[it] - mean }
     }
 
     private fun isClipped(samples: FloatArray): Boolean {

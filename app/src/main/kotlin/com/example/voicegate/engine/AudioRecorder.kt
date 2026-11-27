@@ -27,8 +27,8 @@ class AudioRecorder {
             MediaRecorder.AudioSource.VOICE_RECOGNITION
         )
         val encodings = listOf(
-            AudioFormat.ENCODING_PCM_FLOAT to true,
-            AudioFormat.ENCODING_PCM_16BIT to false
+            AudioFormat.ENCODING_PCM_16BIT to false,
+            AudioFormat.ENCODING_PCM_FLOAT to true
         )
 
         for ((encoding, isFloat) in encodings) {

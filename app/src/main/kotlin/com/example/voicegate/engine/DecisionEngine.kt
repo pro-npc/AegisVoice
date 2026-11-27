@@ -11,9 +11,9 @@ import kotlin.math.sqrt
  */
 object DecisionEngine {
 
-    private const val T_OWNER = 0.65f
-    private const val T_KNOWN = 0.55f
-    private const val T_LOW = 0.45f
+    private const val T_OWNER = 0.54f
+    private const val T_KNOWN = 0.46f
+    private const val T_LOW = 0.35f
     private const val M_MARGIN = 0.05f
 
     enum class Decision { OWNER, KNOWN, UNCERTAIN, UNKNOWN }

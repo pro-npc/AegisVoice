@@ -603,7 +603,7 @@ class VoiceGuardService : Service() {
 
     private fun createAudioRecord(): AudioRecord? {
         val sources = listOf(MediaRecorder.AudioSource.MIC, MediaRecorder.AudioSource.VOICE_RECOGNITION)
-        val encodings = listOf(AudioFormat.ENCODING_PCM_FLOAT to true, AudioFormat.ENCODING_PCM_16BIT to false)
+        val encodings = listOf(AudioFormat.ENCODING_PCM_16BIT to false, AudioFormat.ENCODING_PCM_FLOAT to true)
         for ((enc, isFloat) in encodings) {
             val minBuf = AudioRecord.getMinBufferSize(16000, AudioFormat.CHANNEL_IN_MONO, enc)
             if (minBuf <= 0) continue
