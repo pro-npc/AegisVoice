@@ -23,8 +23,8 @@ class AudioRecorder {
 
     private fun createAudioRecord(): Pair<AudioRecord, Boolean> {
         val sources = listOf(
-            MediaRecorder.AudioSource.VOICE_RECOGNITION,
-            MediaRecorder.AudioSource.MIC
+            MediaRecorder.AudioSource.MIC,
+            MediaRecorder.AudioSource.VOICE_RECOGNITION
         )
         val encodings = listOf(
             AudioFormat.ENCODING_PCM_FLOAT to true,

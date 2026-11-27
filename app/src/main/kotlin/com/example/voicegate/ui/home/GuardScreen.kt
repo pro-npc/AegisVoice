@@ -73,6 +73,7 @@ fun GuardScreen(
         item {
             val activeColor = when {
                 guardState.isListeningForCommand -> Color(0xFFF59E0B)
+                guardState.isSpeechActive -> Color(0xFF3B82F6)
                 guardState.isRunning -> Color(0xFF10B981)
                 else -> Color(0xFF64748B)
             }
@@ -121,6 +122,21 @@ fun GuardScreen(
                         fontWeight = FontWeight.Bold,
                         fontSize = 16.sp
                     )
+                    if (guardState.liveTranscript.isNotBlank()) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            "Hearing: \"${guardState.liveTranscript}\"",
+                            color = Color(0xFF60A5FA),
+                            fontSize = 12.sp
+                        )
+                    } else if (guardState.isSpeechActive) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            "Speech detected...",
+                            color = Color(0xFF60A5FA),
+                            fontSize = 12.sp
+                        )
+                    }
                     if (guardState.lastAction.isNotBlank()) {
                         Spacer(Modifier.height(4.dp))
                         Text(

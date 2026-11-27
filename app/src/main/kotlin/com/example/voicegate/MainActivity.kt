@@ -71,6 +71,7 @@ fun VoiceGateApp(vm: VoiceGateViewModel = viewModel()) {
     val isReady by vm.isReady.collectAsStateWithLifecycle()
     val initStatus by vm.initStatus.collectAsStateWithLifecycle()
     val speakers by vm.speakers.collectAsStateWithLifecycle()
+    val sampleCounts by vm.sampleCounts.collectAsStateWithLifecycle()
     val aliases by vm.aliases.collectAsStateWithLifecycle()
     val auditLogs by vm.auditLogs.collectAsStateWithLifecycle()
     val settings by vm.settings.collectAsStateWithLifecycle()
@@ -184,8 +185,16 @@ fun VoiceGateApp(vm: VoiceGateViewModel = viewModel()) {
                 )
                 2 -> VoicesScreen(
                     speakers = speakers,
+                    sampleCounts = sampleCounts,
                     settings = settings,
-                    onEnrollClick = { overlayScreen = "enroll" },
+                    onEnrollClick = {
+                        vm.resetEnrollState()
+                        overlayScreen = "enroll"
+                    },
+                    onTrainMoreClick = { speaker ->
+                        vm.prepareTrainMore(speaker)
+                        overlayScreen = "enroll"
+                    },
                     onDeleteSpeaker = vm::deleteSpeaker,
                     onMovePriority = vm::moveSpeakerPriority,
                     onUpdatePermissions = vm::updateSpeakerPermissions,

@@ -22,8 +22,10 @@ import com.example.voicegate.db.VoiceGateSettings
 @Composable
 fun VoicesScreen(
     speakers: List<SpeakerEntity>,
+    sampleCounts: Map<Int, Int>,
     settings: VoiceGateSettings,
     onEnrollClick: () -> Unit,
+    onTrainMoreClick: (SpeakerEntity) -> Unit,
     onDeleteSpeaker: (String) -> Unit,
     onMovePriority: (Int, Boolean) -> Unit,
     onUpdatePermissions: (Int, Boolean, Boolean, Boolean, Boolean) -> Unit,
@@ -134,8 +136,9 @@ fun VoicesScreen(
                             Spacer(Modifier.width(10.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(speaker.name, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                                val count = sampleCounts[speaker.id] ?: 0
                                 Text(
-                                    if (speaker.isOwner) "OWNER" else "KNOWN",
+                                    "${if (speaker.isOwner) "OWNER" else "KNOWN"} • $count samples",
                                     color = Color(0xFF94A3B8),
                                     fontSize = 11.sp
                                 )
@@ -194,6 +197,16 @@ fun VoicesScreen(
                                 label = { Text("Controls", fontSize = 11.sp) },
                                 modifier = Modifier.weight(1f)
                             )
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        OutlinedButton(
+                            onClick = { onTrainMoreClick(speaker) },
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Icon(Icons.Default.Add, null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Train More (Add Samples for Better Accuracy)", fontSize = 12.sp)
                         }
                     }
                 }

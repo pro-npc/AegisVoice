@@ -29,6 +29,10 @@ class VoiceGateViewModel(app: Application) : AndroidViewModel(app) {
     val speakers: StateFlow<List<SpeakerEntity>> = db.speakerDao().observeAll()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    val sampleCounts: StateFlow<Map<Int, Int>> = db.centroidDao().observeAll()
+        .map { list -> list.associate { it.speakerId to it.nEmbeddings } }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
+
     val aliases: StateFlow<List<CommandAliasEntity>> = db.commandAliasDao().observeAll()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
@@ -274,6 +278,17 @@ class VoiceGateViewModel(app: Application) : AndroidViewModel(app) {
 
     fun resetEnrollState() {
         _enrollState.value = EnrollUiState()
+    }
+
+    fun prepareTrainMore(speaker: SpeakerEntity) {
+        _enrollState.value = EnrollUiState(
+            name = speaker.name,
+            isOwner = speaker.isOwner,
+            canUnlock = speaker.canUnlock,
+            canOpenApps = speaker.canOpenApps,
+            canCall = speaker.canCall,
+            canControlDevice = speaker.canControlDevice
+        )
     }
 
     fun resetIdentifyState() {

@@ -32,7 +32,9 @@ import java.util.concurrent.atomic.AtomicBoolean
 data class GuardRuntimeState(
     val isRunning: Boolean = false,
     val isListeningForCommand: Boolean = false,
+    val isSpeechActive: Boolean = false,
     val statusText: String = "Stopped",
+    val liveTranscript: String = "",
     val lastTranscript: String = "",
     val lastAction: String = ""
 )
@@ -200,7 +202,11 @@ class VoiceGuardService : Service() {
             try {
                 _state.update { it.copy(isRunning = true, statusText = "Initializing models...") }
                 pipeline.init()
-                guardVad = ModelManager.createVad(this@VoiceGuardService)
+                guardVad = ModelManager.createVad(
+                    this@VoiceGuardService,
+                    threshold = 0.30f,
+                    minSpeechDuration = 0.15f
+                )
                 recognizer = ModelManager.createOnlineRecognizer(this@VoiceGuardService)
 
                 val ringBuffer = AudioRingBuffer(48000) // 3.0s at 16kHz
@@ -284,13 +290,21 @@ class VoiceGuardService : Service() {
                     }
 
                     if (guardVad.isSpeechDetected()) {
-                        speechHangoverFrames = 12 // 1.2s hangover
+                        speechHangoverFrames = 14 // 1.4s hangover
                     } else if (speechHangoverFrames > 0) {
                         speechHangoverFrames--
                     }
 
-                    if (speechHangoverFrames == 0) {
+                    val speechNow = speechHangoverFrames > 0
+                    if (_state.value.isSpeechActive != speechNow) {
+                        _state.update { it.copy(isSpeechActive = speechNow) }
+                    }
+
+                    if (!speechNow) {
                         recognizer!!.reset(asrStream)
+                        if (_state.value.liveTranscript.isNotEmpty()) {
+                            _state.update { it.copy(liveTranscript = "") }
+                        }
                         continue
                     }
 
@@ -300,6 +314,9 @@ class VoiceGuardService : Service() {
                     while (asr.isReady(asrStream)) asr.decode(asrStream)
 
                     val partialText = asr.getResult(asrStream).text.trim()
+                    if (partialText != _state.value.liveTranscript) {
+                        _state.update { it.copy(liveTranscript = partialText) }
+                    }
                     val matchedWake = findWakePhrase(partialText, settingsStore.settings.value.wakePhraseList())
 
                     if (matchedWake != null) {
@@ -346,11 +363,45 @@ class VoiceGuardService : Service() {
 
     private fun findWakePhrase(text: String, wakePhrases: List<String>): String? {
         if (text.isBlank()) return null
-        val lower = text.lowercase()
-        return wakePhrases.firstOrNull { phrase ->
-            val p = phrase.trim().lowercase()
-            p.isNotEmpty() && lower.contains(p)
+        val lower = text.lowercase().replace(Regex("[^a-z0-9\\s]"), " ").replace(Regex("\\s+"), " ").trim()
+        val noSpace = lower.replace(" ", "")
+        val words = lower.split(" ").filter { it.isNotEmpty() }
+
+        for (phrase in wakePhrases) {
+            val p = phrase.trim().lowercase().replace(Regex("[^a-z0-9\\s]"), " ").replace(Regex("\\s+"), " ").trim()
+            if (p.isEmpty()) continue
+            val pNoSpace = p.replace(" ", "")
+            if (lower.contains(p) || noSpace.contains(pNoSpace)) return phrase.trim()
+
+            // Fuzzy single-word / bigram match for ASR variations (e.g. "arises"->"arise", "alfa"->"alpha")
+            if (pNoSpace.length >= 4) {
+                for (w in words) {
+                    if (levenshteinSim(w, pNoSpace) >= 0.78f) return phrase.trim()
+                }
+                for (i in 0 until words.size - 1) {
+                    val bigram = words[i] + words[i + 1]
+                    if (levenshteinSim(bigram, pNoSpace) >= 0.80f) return phrase.trim()
+                }
+            }
         }
+        return null
+    }
+
+    private fun levenshteinSim(a: String, b: String): Float {
+        val maxLen = maxOf(a.length, b.length)
+        if (maxLen == 0) return 1f
+        val dp = IntArray(b.length + 1) { it }
+        for (i in 1..a.length) {
+            var prev = i - 1
+            dp[0] = i
+            for (j in 1..b.length) {
+                val temp = dp[j]
+                val cost = if (a[i - 1] == b[j - 1]) 0 else 1
+                dp[j] = minOf(dp[j] + 1, dp[j - 1] + 1, prev + cost)
+                prev = temp
+            }
+        }
+        return 1f - (dp[b.length].toFloat() / maxLen)
     }
 
     private suspend fun handleWakeTriggered(
@@ -471,7 +522,7 @@ class VoiceGuardService : Service() {
     }
 
     private fun createAudioRecord(): AudioRecord? {
-        val sources = listOf(MediaRecorder.AudioSource.VOICE_RECOGNITION, MediaRecorder.AudioSource.MIC)
+        val sources = listOf(MediaRecorder.AudioSource.MIC, MediaRecorder.AudioSource.VOICE_RECOGNITION)
         val encodings = listOf(AudioFormat.ENCODING_PCM_FLOAT to true, AudioFormat.ENCODING_PCM_16BIT to false)
         for ((enc, isFloat) in encodings) {
             val minBuf = AudioRecord.getMinBufferSize(16000, AudioFormat.CHANNEL_IN_MONO, enc)

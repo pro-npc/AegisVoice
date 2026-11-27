@@ -50,12 +50,16 @@ object ModelManager {
         return SpeakerEmbeddingExtractor(assetManager = null, config = config)
     }
 
-    fun createVad(context: Context): Vad {
+    fun createVad(
+        context: Context,
+        threshold: Float = 0.5f,
+        minSpeechDuration: Float = 0.25f
+    ): Vad {
         val modelPath = copyAsset(context, VAD_MODEL)
         val sileroConfig = SileroVadModelConfig(
             model = modelPath,
-            threshold = 0.5f,
-            minSpeechDuration = 0.25f,
+            threshold = threshold,
+            minSpeechDuration = minSpeechDuration,
             minSilenceDuration = 0.5f,
             windowSize = 512
         )

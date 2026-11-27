@@ -126,6 +126,9 @@ interface CentroidDao {
     @Query("SELECT * FROM profile_centroids")
     suspend fun getAll(): List<CentroidEntity>
 
+    @Query("SELECT * FROM profile_centroids")
+    fun observeAll(): Flow<List<CentroidEntity>>
+
     @Query("SELECT * FROM profile_centroids WHERE speaker_id = :speakerId")
     suspend fun getBySpeaker(speakerId: Int): CentroidEntity?
 }
