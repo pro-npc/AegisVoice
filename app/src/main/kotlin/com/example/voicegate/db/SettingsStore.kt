@@ -10,7 +10,8 @@ data class VoiceGateSettings(
     val kwsThreshold: Float = 0.25f,
     val kwsScore: Float = 1.5f,
     val ttsFeedback: Boolean = true,
-    val autoStartOnBoot: Boolean = false
+    val autoStartOnBoot: Boolean = false,
+    val guardEnabled: Boolean = false
 ) {
     fun wakePhraseList(): List<String> =
         wakePhrases.split(",").map { it.trim() }.filter { it.isNotEmpty() }
@@ -28,7 +29,8 @@ class SettingsStore(context: Context) {
         kwsThreshold = prefs.getFloat("kws_threshold", 0.25f),
         kwsScore = prefs.getFloat("kws_score", 1.5f),
         ttsFeedback = prefs.getBoolean("tts_feedback", true),
-        autoStartOnBoot = prefs.getBoolean("auto_start_boot", false)
+        autoStartOnBoot = prefs.getBoolean("auto_start_boot", false),
+        guardEnabled = prefs.getBoolean("guard_enabled", false)
     )
 
     fun update(transform: (VoiceGateSettings) -> VoiceGateSettings) {
@@ -40,6 +42,7 @@ class SettingsStore(context: Context) {
             .putFloat("kws_score", next.kwsScore)
             .putBoolean("tts_feedback", next.ttsFeedback)
             .putBoolean("auto_start_boot", next.autoStartOnBoot)
+            .putBoolean("guard_enabled", next.guardEnabled)
             .apply()
         _settings.value = next
     }

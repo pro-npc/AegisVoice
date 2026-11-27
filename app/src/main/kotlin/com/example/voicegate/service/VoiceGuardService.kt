@@ -11,6 +11,8 @@ import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.example.voicegate.MainActivity
@@ -84,6 +86,7 @@ class VoiceGuardService : Service() {
     private lateinit var executor: CommandExecutor
 
     private var recognizer: OnlineRecognizer? = null
+    private var wakeLock: PowerManager.WakeLock? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -97,6 +100,7 @@ class VoiceGuardService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                settingsStore.update { it.copy(guardEnabled = false) }
                 stopGuard()
                 return START_NOT_STICKY
             }
@@ -112,10 +116,12 @@ class VoiceGuardService : Service() {
                     stopSelf()
                     return START_NOT_STICKY
                 }
+                settingsStore.update { it.copy(guardEnabled = true) }
                 if (!startForegroundWithNotification("Listening for wake word...")) {
                     stopSelf()
                     return START_NOT_STICKY
                 }
+                acquireWakeLock()
                 startGuardLoop()
                 return START_STICKY
             }
@@ -481,9 +487,61 @@ class VoiceGuardService : Service() {
         return null
     }
 
+    private fun acquireWakeLock() {
+        try {
+            if (wakeLock?.isHeld == true) return
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AegisVoice::GuardWakeLock").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun releaseWakeLock() {
+        try {
+            if (wakeLock?.isHeld == true) wakeLock?.release()
+        } catch (_: Exception) {}
+        wakeLock = null
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // Survive swipe-away from Recent Apps by scheduling an immediate foreground restart
+        if (settingsStore.settings.value.guardEnabled) {
+            try {
+                val restartIntent = Intent(applicationContext, VoiceGuardService::class.java).apply {
+                    action = ACTION_START
+                }
+                val pi = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    PendingIntent.getForegroundService(
+                        applicationContext,
+                        1002,
+                        restartIntent,
+                        PendingIntent.FLAG_ONE_SHOT or PendingIntent.FLAG_IMMUTABLE
+                    )
+                } else {
+                    PendingIntent.getService(
+                        applicationContext,
+                        1002,
+                        restartIntent,
+                        PendingIntent.FLAG_ONE_SHOT or PendingIntent.FLAG_IMMUTABLE
+                    )
+                }
+                val am = getSystemService(Context.ALARM_SERVICE) as AlarmManager
+                am.setAndAllowWhileIdle(
+                    AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                    SystemClock.elapsedRealtime() + 500L,
+                    pi
+                )
+            } catch (_: Exception) {}
+        }
+        super.onTaskRemoved(rootIntent)
+    }
+
     private fun stopGuard() {
         listenJob?.cancel()
         listenJob = null
+        releaseWakeLock()
         _state.update { it.copy(isRunning = false, isListeningForCommand = false, statusText = "Stopped") }
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -510,6 +568,7 @@ class VoiceGuardService : Service() {
         listenJob?.cancel()
         scope.cancel()
         executor.release()
+        releaseWakeLock()
         _state.update { it.copy(isRunning = false, isListeningForCommand = false, statusText = "Stopped") }
         super.onDestroy()
     }

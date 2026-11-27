@@ -50,6 +50,9 @@ class VoiceGateViewModel(app: Application) : AndroidViewModel(app) {
                 pipeline.init()
                 _initStatus.value = "Ready"
                 _isReady.value = true
+                if (settingsStore.settings.value.guardEnabled && !VoiceGuardService.state.value.isRunning) {
+                    VoiceGuardService.start(app)
+                }
             } catch (e: Exception) {
                 _initStatus.value = "Error: ${e.message}"
             }
