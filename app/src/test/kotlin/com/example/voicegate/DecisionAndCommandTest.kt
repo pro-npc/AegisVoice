@@ -80,4 +80,12 @@ class DecisionAndCommandTest {
         val cmd3 = CommandParser.parse("Arise", wakes, aliases)
         assertTrue(cmd3 is VoiceCommand.Unlock)
     }
+
+    @Test
+    fun `version comparison detects newer releases accurately`() {
+        assertTrue(AppUpdater.isNewerVersion("1.0.4", "1.0.3"))
+        assertTrue(AppUpdater.isNewerVersion("1.1.0", "1.0.9"))
+        assertFalse(AppUpdater.isNewerVersion("1.0.3", "1.0.3"))
+        assertFalse(AppUpdater.isNewerVersion("1.0.2", "1.0.3"))
+    }
 }

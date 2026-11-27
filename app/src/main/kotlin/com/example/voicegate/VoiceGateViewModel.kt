@@ -4,8 +4,10 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.voicegate.db.*
+import com.example.voicegate.engine.AppUpdater
 import com.example.voicegate.engine.AudioRecorder
 import com.example.voicegate.engine.DecisionEngine
+import com.example.voicegate.engine.UpdateInfo
 import com.example.voicegate.engine.VoiceGatePipeline
 import com.example.voicegate.service.VoiceGuardService
 import com.example.voicegate.ui.enroll.EnrollUiState
@@ -43,6 +45,18 @@ class VoiceGateViewModel(app: Application) : AndroidViewModel(app) {
     val initStatus = _initStatus.asStateFlow()
     private val _isReady = MutableStateFlow(false)
     val isReady = _isReady.asStateFlow()
+
+    data class UpdateUiState(
+        val currentVersion: String = "",
+        val isChecking: Boolean = false,
+        val isDownloading: Boolean = false,
+        val downloadProgress: Float = 0f,
+        val updateInfo: UpdateInfo? = null,
+        val statusMessage: String? = null
+    )
+
+    private val _updateState = MutableStateFlow(UpdateUiState(currentVersion = AppUpdater.getCurrentVersion(app)))
+    val updateState = _updateState.asStateFlow()
 
     init {
         viewModelScope.launch(Dispatchers.IO) {
@@ -264,5 +278,40 @@ class VoiceGateViewModel(app: Application) : AndroidViewModel(app) {
 
     fun resetIdentifyState() {
         _identifyState.value = IdentifyUiState()
+    }
+
+    // --- App Updates ---
+    fun checkForUpdates() {
+        if (_updateState.value.isChecking || _updateState.value.isDownloading) return
+        viewModelScope.launch {
+            _updateState.update { it.copy(isChecking = true, statusMessage = "Checking GitHub Releases...") }
+            try {
+                val info = AppUpdater.checkForUpdate(getApplication())
+                val msg = if (info.isUpdateAvailable) {
+                    "Update available: v${info.latestVersion}"
+                } else {
+                    "You are on the latest version (v${info.currentVersion})"
+                }
+                _updateState.update { it.copy(isChecking = false, updateInfo = info, statusMessage = msg) }
+            } catch (e: Exception) {
+                _updateState.update { it.copy(isChecking = false, statusMessage = "Check failed: ${e.message}") }
+            }
+        }
+    }
+
+    fun downloadAndInstallUpdate() {
+        val url = _updateState.value.updateInfo?.downloadUrl ?: return
+        if (_updateState.value.isDownloading) return
+        viewModelScope.launch {
+            _updateState.update { it.copy(isDownloading = true, downloadProgress = 0f, statusMessage = "Downloading update...") }
+            try {
+                val resultMsg = AppUpdater.downloadAndInstall(getApplication(), url) { progress ->
+                    _updateState.update { it.copy(downloadProgress = progress) }
+                }
+                _updateState.update { it.copy(isDownloading = false, statusMessage = resultMsg) }
+            } catch (e: Exception) {
+                _updateState.update { it.copy(isDownloading = false, statusMessage = "Download failed: ${e.message}") }
+            }
+        }
     }
 }

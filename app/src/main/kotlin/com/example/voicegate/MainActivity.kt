@@ -77,6 +77,7 @@ fun VoiceGateApp(vm: VoiceGateViewModel = viewModel()) {
     val guardState by vm.guardState.collectAsStateWithLifecycle()
     val enrollState by vm.enrollState.collectAsStateWithLifecycle()
     val identifyState by vm.identifyState.collectAsStateWithLifecycle()
+    val updateState by vm.updateState.collectAsStateWithLifecycle()
 
     var selectedTab by remember { mutableIntStateOf(0) }
     var overlayScreen by remember { mutableStateOf<String?>(null) }
@@ -196,8 +197,11 @@ fun VoiceGateApp(vm: VoiceGateViewModel = viewModel()) {
                 )
                 4 -> SettingsScreen(
                     settings = settings,
+                    updateState = updateState,
                     onToggleTts = vm::toggleTts,
-                    onToggleBoot = vm::toggleAutoStart
+                    onToggleBoot = vm::toggleAutoStart,
+                    onCheckUpdate = vm::checkForUpdates,
+                    onDownloadUpdate = vm::downloadAndInstallUpdate
                 )
             }
         }

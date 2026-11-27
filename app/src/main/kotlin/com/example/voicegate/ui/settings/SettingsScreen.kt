@@ -27,14 +27,18 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import com.example.voicegate.VoiceGateViewModel
 import com.example.voicegate.db.VoiceGateSettings
 import com.example.voicegate.service.VoiceGateAccessibilityService
 
 @Composable
 fun SettingsScreen(
     settings: VoiceGateSettings,
+    updateState: VoiceGateViewModel.UpdateUiState,
     onToggleTts: (Boolean) -> Unit,
-    onToggleBoot: (Boolean) -> Unit
+    onToggleBoot: (Boolean) -> Unit,
+    onCheckUpdate: () -> Unit,
+    onDownloadUpdate: () -> Unit
 ) {
     val context = LocalContext.current
     var refreshKey by remember { mutableIntStateOf(0) }
@@ -170,6 +174,70 @@ fun SettingsScreen(
                             Text("Attempt to start guard when phone restarts", color = Color(0xFF94A3B8), fontSize = 12.sp)
                         }
                         Switch(checked = settings.autoStartOnBoot, onCheckedChange = onToggleBoot)
+                    }
+                }
+            }
+        }
+
+        // App Updates Card
+        item {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = Color(0xFF1E293B))
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column {
+                            Text("App Updates", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                            Text("Current version: v${updateState.currentVersion}", color = Color(0xFF94A3B8), fontSize = 12.sp)
+                        }
+                        OutlinedButton(
+                            onClick = onCheckUpdate,
+                            enabled = !updateState.isChecking && !updateState.isDownloading
+                        ) {
+                            Text(if (updateState.isChecking) "Checking..." else "Check Update")
+                        }
+                    }
+
+                    updateState.statusMessage?.let { msg ->
+                        Text(
+                            msg,
+                            color = if (updateState.updateInfo?.isUpdateAvailable == true) Color(0xFF10B981) else Color(0xFF94A3B8),
+                            fontSize = 12.sp
+                        )
+                    }
+
+                    if (updateState.updateInfo?.isUpdateAvailable == true) {
+                        if (updateState.updateInfo.releaseNotes.isNotBlank()) {
+                            Text(
+                                updateState.updateInfo.releaseNotes,
+                                color = Color(0xFFCBD5E1),
+                                fontSize = 11.sp
+                            )
+                        }
+                        if (updateState.isDownloading) {
+                            LinearProgressIndicator(
+                                progress = { updateState.downloadProgress },
+                                modifier = Modifier.fillMaxWidth(),
+                                drawStopIndicator = {}
+                            )
+                        } else {
+                            Button(
+                                onClick = onDownloadUpdate,
+                                modifier = Modifier.fillMaxWidth(),
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF10B981)),
+                                shape = RoundedCornerShape(12.dp)
+                            ) {
+                                Icon(Icons.Default.SystemUpdate, null)
+                                Spacer(Modifier.width(8.dp))
+                                Text("Download & Install v${updateState.updateInfo.latestVersion}", fontWeight = FontWeight.Bold)
+                            }
+                        }
                     }
                 }
             }
