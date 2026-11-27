@@ -2,6 +2,11 @@
 
 Offline biometric speaker verification, lock control, and customizable voice-command assistant for Android — powered by **sherpa-onnx**, **CAM++**, **Silero VAD**, and **Zipformer** streaming ASR.
 
+## Download APK
+
+- **[Download AegisVoice v1.0.0 (Debug APK, 172 MB)](https://github.com/pro-npc/AegisVoice/releases/latest/download/AegisVoice-v1.0.0-debug.apk)**
+- Or browse all versions on the [Releases page](https://github.com/pro-npc/AegisVoice/releases).
+
 ## Features
 
 - **100% On-Device & Offline:** All audio capture, VAD, wake-word spotting, speech-to-text, and speaker verification run locally on CPU with zero cloud calls.
