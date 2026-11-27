@@ -30,6 +30,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 data class GuardRuntimeState(
     val isRunning: Boolean = false,
@@ -202,7 +203,7 @@ class VoiceGuardService : Service() {
             var asrStream: OnlineStream? = null
             val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
             val micYielded = AtomicBoolean(false)
-            @Volatile var ownSessionId = -1
+            val ownSessionId = AtomicInteger(-1)
 
             fun isOtherAudioActive(configs: List<AudioRecordingConfiguration>): Boolean {
                 val mode = audioManager.mode
@@ -210,7 +211,8 @@ class VoiceGuardService : Service() {
                     mode == AudioManager.MODE_IN_COMMUNICATION ||
                     mode == AudioManager.MODE_RINGTONE
                 ) return true
-                return configs.any { it.clientAudioSessionId != ownSessionId }
+                val own = ownSessionId.get()
+                return configs.any { it.clientAudioSessionId != own }
             }
 
             val recordingCallback = object : AudioManager.AudioRecordingCallback() {
@@ -247,14 +249,14 @@ class VoiceGuardService : Service() {
                     if (rec != null) return true
                     val created = createAudioRecord() ?: return false
                     rec = created
-                    ownSessionId = created.audioSessionId
+                    ownSessionId.set(created.audioSessionId)
                     isFloat = created.audioFormat == AudioFormat.ENCODING_PCM_FLOAT
                     created.startRecording()
                     return true
                 }
 
                 fun releaseMic() {
-                    ownSessionId = -1
+                    ownSessionId.set(-1)
                     try { rec?.stop() } catch (_: Exception) {}
                     try { rec?.release() } catch (_: Exception) {}
                     rec = null
