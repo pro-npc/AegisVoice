@@ -4,7 +4,7 @@ Offline biometric speaker verification, lock control, and customizable voice-com
 
 ## Download APK
 
-- **[Download AegisVoice v1.0.0 (Debug APK, 172 MB)](https://github.com/pro-npc/AegisVoice/releases/latest/download/AegisVoice-v1.0.0-debug.apk)**
+- **[Download AegisVoice Latest (Debug APK)](https://github.com/pro-npc/AegisVoice/releases/latest/download/AegisVoice-debug.apk)**
 - Or browse all versions on the [Releases page](https://github.com/pro-npc/AegisVoice/releases).
 
 ## Features

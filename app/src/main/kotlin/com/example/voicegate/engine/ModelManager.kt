@@ -125,7 +125,7 @@ object ModelManager {
             numThreads = 4,
             debug = false,
             provider = "cpu",
-            modelType = "zipformer2"
+            modelType = ""
         )
         val endpointConfig = EndpointConfig(
             rule1 = EndpointRule(mustContainNonSilence = false, minTrailingSilence = 2.0f, minUtteranceLength = 0.0f),

@@ -26,6 +26,7 @@ import com.example.voicegate.ui.commands.CommandsScreen
 import com.example.voicegate.ui.enroll.EnrollScreen
 import com.example.voicegate.ui.home.GuardScreen
 import com.example.voicegate.ui.identify.IdentifyScreen
+import com.example.voicegate.ui.logs.LogsScreen
 import com.example.voicegate.ui.settings.SettingsScreen
 import com.example.voicegate.ui.theme.VoiceGateTheme
 import com.example.voicegate.ui.voices.VoicesScreen
@@ -147,6 +148,12 @@ fun VoiceGateApp(vm: VoiceGateViewModel = viewModel()) {
                 NavigationBarItem(
                     selected = selectedTab == 3,
                     onClick = { selectedTab = 3 },
+                    icon = { Icon(Icons.Default.History, null) },
+                    label = { Text("Logs") }
+                )
+                NavigationBarItem(
+                    selected = selectedTab == 4,
+                    onClick = { selectedTab = 4 },
                     icon = { Icon(Icons.Default.Settings, null) },
                     label = { Text("Setup") }
                 )
@@ -183,7 +190,11 @@ fun VoiceGateApp(vm: VoiceGateViewModel = viewModel()) {
                     onUpdatePermissions = vm::updateSpeakerPermissions,
                     onThresholdChange = vm::updateOwnerThreshold
                 )
-                3 -> SettingsScreen(
+                3 -> LogsScreen(
+                    auditLogs = auditLogs,
+                    onClearLogs = vm::clearLogs
+                )
+                4 -> SettingsScreen(
                     settings = settings,
                     onToggleTts = vm::toggleTts,
                     onToggleBoot = vm::toggleAutoStart

@@ -18,7 +18,7 @@ class VoiceGateViewModel(app: Application) : AndroidViewModel(app) {
 
     private val db = VoiceGateDatabase.getInstance(app)
     private val settingsStore = SettingsStore(app)
-    private val pipeline = VoiceGatePipeline(app, db)
+    private val pipeline = VoiceGatePipeline.getInstance(app)
     private val recorder = AudioRecorder()
 
     val settings = settingsStore.settings

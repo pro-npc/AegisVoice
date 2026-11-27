@@ -15,10 +15,22 @@ import kotlin.math.sqrt
  * Core VoiceGate pipeline — VAD -> windowed L2-normalized CAM++ embeddings ->
  * outlier removal -> centroid scoring -> fail-closed decision.
  */
-class VoiceGatePipeline(
+class VoiceGatePipeline private constructor(
     private val context: Context,
     private val db: VoiceGateDatabase
 ) {
+    companion object {
+        @Volatile
+        private var INSTANCE: VoiceGatePipeline? = null
+
+        fun getInstance(context: Context): VoiceGatePipeline {
+            return INSTANCE ?: synchronized(this) {
+                val appCtx = context.applicationContext
+                INSTANCE ?: VoiceGatePipeline(appCtx, VoiceGateDatabase.getInstance(appCtx))
+                    .also { INSTANCE = it }
+            }
+        }
+    }
     private lateinit var extractor: SpeakerEmbeddingExtractor
     private lateinit var vad: Vad
     private val pipelineMutex = Mutex()
