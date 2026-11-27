@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">AegisVoice</string>
+    <string name="accessibility_description">Allows AegisVoice to lock the screen and take screenshots via verified voice commands without disabling Fingerprint, Face, or PIN unlock.</string>
+</resources>

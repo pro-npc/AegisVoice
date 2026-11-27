@@ -1,0 +1,519 @@
+package com.example.voicegate.service
+
+import android.Manifest
+import android.app.*
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaRecorder
+import android.os.Build
+import android.os.IBinder
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import com.example.voicegate.MainActivity
+import com.example.voicegate.db.AuditLogEntity
+import com.example.voicegate.db.SettingsStore
+import com.example.voicegate.db.VoiceGateDatabase
+import com.example.voicegate.engine.*
+import com.k2fsa.sherpa.onnx.KeywordSpotter
+import com.k2fsa.sherpa.onnx.OnlineRecognizer
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import java.util.concurrent.atomic.AtomicBoolean
+
+data class GuardRuntimeState(
+    val isRunning: Boolean = false,
+    val isListeningForCommand: Boolean = false,
+    val statusText: String = "Stopped",
+    val lastTranscript: String = "",
+    val lastAction: String = ""
+)
+
+class VoiceGuardService : Service() {
+
+    companion object {
+        const val CHANNEL_ID = "voicegate_guard_channel"
+        const val NOTIFICATION_ID = 1001
+        const val ACTION_START = "com.example.voicegate.START_GUARD"
+        const val ACTION_STOP = "com.example.voicegate.STOP_GUARD"
+        const val ACTION_RELOAD = "com.example.voicegate.RELOAD_GUARD"
+
+        private val _state = MutableStateFlow(GuardRuntimeState())
+        val state = _state.asStateFlow()
+
+        fun start(context: Context) {
+            val intent = Intent(context, VoiceGuardService::class.java).apply { action = ACTION_START }
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun stop(context: Context) {
+            val intent = Intent(context, VoiceGuardService::class.java).apply { action = ACTION_STOP }
+            context.startService(intent)
+        }
+
+        fun reload(context: Context) {
+            if (!_state.value.isRunning) return
+            val intent = Intent(context, VoiceGuardService::class.java).apply { action = ACTION_RELOAD }
+            context.startService(intent)
+        }
+    }
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var listenJob: Job? = null
+    private val reloadRequested = AtomicBoolean(false)
+
+    private lateinit var db: VoiceGateDatabase
+    private lateinit var settingsStore: SettingsStore
+    private lateinit var pipeline: VoiceGatePipeline
+    private lateinit var executor: CommandExecutor
+
+    private var kws: KeywordSpotter? = null
+    private var recognizer: OnlineRecognizer? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        db = VoiceGateDatabase.getInstance(this)
+        settingsStore = SettingsStore(this)
+        pipeline = VoiceGatePipeline(this, db)
+        executor = CommandExecutor(this)
+        createNotificationChannel()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP -> {
+                stopGuard()
+                return START_NOT_STICKY
+            }
+            ACTION_RELOAD -> {
+                reloadRequested.set(true)
+                return START_STICKY
+            }
+            else -> {
+                if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+                    != PackageManager.PERMISSION_GRANTED
+                ) {
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                startForegroundWithNotification("Listening for wake word...")
+                startGuardLoop()
+                return START_STICKY
+            }
+        }
+    }
+
+    private fun startForegroundWithNotification(text: String) {
+        val openIntent = PendingIntent.getActivity(
+            this, 0, Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val stopIntent = PendingIntent.getService(
+            this, 1, Intent(this, VoiceGuardService::class.java).apply { action = ACTION_STOP },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+        val notification = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle("AegisVoice Guard Active")
+            .setContentText(text)
+            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setOngoing(true)
+            .setSilent(true)
+            .setContentIntent(openIntent)
+            .addAction(android.R.drawable.ic_media_pause, "Stop", stopIntent)
+            .build()
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun updateNotification(text: String) {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val openIntent = PendingIntent.getActivity(
+            this, 0, Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val stopIntent = PendingIntent.getService(
+            this, 1, Intent(this, VoiceGuardService::class.java).apply { action = ACTION_STOP },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val notification = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle("AegisVoice Guard Active")
+            .setContentText(text)
+            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setOngoing(true)
+            .setSilent(true)
+            .setContentIntent(openIntent)
+            .addAction(android.R.drawable.ic_media_pause, "Stop", stopIntent)
+            .build()
+        nm.notify(NOTIFICATION_ID, notification)
+    }
+
+    private fun startGuardLoop() {
+        if (listenJob?.isActive == true) return
+
+        listenJob = scope.launch {
+            var rec: AudioRecord? = null
+            var kwsStream: com.k2fsa.sherpa.onnx.OnlineStream? = null
+            var guardVad: com.k2fsa.sherpa.onnx.Vad? = null
+            try {
+                _state.update { it.copy(isRunning = true, statusText = "Initializing models...") }
+                pipeline.init()
+
+                val settings = settingsStore.settings.value
+                guardVad = ModelManager.createVad(this@VoiceGuardService)
+                kws = ModelManager.createKeywordSpotter(
+                    this@VoiceGuardService,
+                    settings.wakePhraseList(),
+                    settings.kwsScore,
+                    settings.kwsThreshold
+                )
+                recognizer = ModelManager.createOnlineRecognizer(this@VoiceGuardService)
+
+                val ringBuffer = AudioRingBuffer(48000) // 3.0s at 16kHz
+                rec = createAudioRecord() ?: run {
+                    _state.update { it.copy(isRunning = false, statusText = "Microphone unavailable") }
+                    stopSelf()
+                    return@launch
+                }
+
+                val chunkSize = 1600 // 100ms
+                val floatChunk = FloatArray(chunkSize)
+                val shortChunk = ShortArray(chunkSize)
+                val isFloat = rec.audioFormat == AudioFormat.ENCODING_PCM_FLOAT
+                var speechHangoverFrames = 0
+                var wasSpeakingTts = false
+                val vadBuf = FloatArray(512)
+                var vadCarry = FloatArray(0)
+
+                kwsStream = kws!!.createStream()
+                rec.startRecording()
+
+                _state.update {
+                    it.copy(
+                        isRunning = true,
+                        isListeningForCommand = false,
+                        statusText = "Listening (${settings.wakePhraseList().firstOrNull() ?: "Arise"})"
+                    )
+                }
+
+                while (isActive) {
+                    if (reloadRequested.getAndSet(false)) {
+                        val s = settingsStore.settings.value
+                        kwsStream?.release()
+                        kws?.release()
+                        kws = ModelManager.createKeywordSpotter(
+                            this@VoiceGuardService,
+                            s.wakePhraseList(),
+                            s.kwsScore,
+                            s.kwsThreshold
+                        )
+                        kwsStream = kws!!.createStream()
+                        pipeline.reloadCache()
+                        _state.update {
+                            it.copy(statusText = "Listening (${s.wakePhraseList().firstOrNull() ?: "Arise"})")
+                        }
+                    }
+
+                    val read = if (isFloat) {
+                        rec.read(floatChunk, 0, chunkSize, AudioRecord.READ_BLOCKING)
+                    } else {
+                        rec.read(shortChunk, 0, chunkSize, AudioRecord.READ_BLOCKING)
+                    }
+                    if (read <= 0) continue
+
+                    val samples = if (isFloat) {
+                        floatChunk.copyOf(read)
+                    } else {
+                        FloatArray(read) { shortChunk[it] / 32768f }
+                    }
+
+                    // TTS Self-Echo Prevention: ignore mic input while TTS is speaking
+                    if (executor.isSpeaking()) {
+                        wasSpeakingTts = true
+                        continue
+                    } else if (wasSpeakingTts) {
+                        wasSpeakingTts = false
+                        ringBuffer.clear()
+                        guardVad.reset()
+                        kwsStream?.let { kws!!.reset(it) }
+                        vadCarry = FloatArray(0)
+                        speechHangoverFrames = 0
+                        continue
+                    }
+
+                    ringBuffer.write(samples, read)
+
+                    // Stage 0: Silero VAD gate (keeps KeywordSpotter asleep during silence)
+                    val combinedVad = if (vadCarry.isEmpty()) samples else vadCarry + samples
+                    var vIdx = 0
+                    while (vIdx + 512 <= combinedVad.size) {
+                        System.arraycopy(combinedVad, vIdx, vadBuf, 0, 512)
+                        guardVad.acceptWaveform(vadBuf)
+                        while (!guardVad.empty()) guardVad.pop()
+                        vIdx += 512
+                    }
+                    vadCarry = if (vIdx < combinedVad.size) {
+                        combinedVad.copyOfRange(vIdx, combinedVad.size)
+                    } else {
+                        FloatArray(0)
+                    }
+
+                    if (guardVad.isSpeechDetected()) {
+                        speechHangoverFrames = 12 // 1.2s hangover
+                    } else if (speechHangoverFrames > 0) {
+                        speechHangoverFrames--
+                    }
+
+                    if (speechHangoverFrames == 0) {
+                        continue
+                    }
+
+                    val activeKwsStream = kwsStream ?: continue
+                    kws!!.acceptWaveformSafe(activeKwsStream, samples)
+
+                    val kwsResult = kws!!.getResult(activeKwsStream)
+                    if (kwsResult.keyword.isNotBlank()) {
+                        val wakePhrase = kwsResult.keyword.trim()
+                        kws!!.reset(activeKwsStream)
+
+                        // Stage 2: Capture command + verify Owner voice
+                        handleWakeTriggered(
+                            wakePhrase = wakePhrase,
+                            ringBuffer = ringBuffer,
+                            rec = rec,
+                            isFloat = isFloat
+                        )
+                        ringBuffer.clear()
+                        guardVad.reset()
+                        vadCarry = FloatArray(0)
+                        speechHangoverFrames = 0
+                        kws!!.reset(activeKwsStream)
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _state.update {
+                    it.copy(
+                        isRunning = false,
+                        isListeningForCommand = false,
+                        statusText = "Guard error: ${e.message ?: "Unknown"}"
+                    )
+                }
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+            } finally {
+                try { rec?.stop() } catch (_: Exception) {}
+                try { rec?.release() } catch (_: Exception) {}
+                try { kwsStream?.release() } catch (_: Exception) {}
+                try { kws?.release() } catch (_: Exception) {}
+                try { guardVad?.release() } catch (_: Exception) {}
+                try { recognizer?.release() } catch (_: Exception) {}
+                kws = null
+                recognizer = null
+            }
+        }
+    }
+
+    private fun KeywordSpotter.acceptWaveformSafe(
+        stream: com.k2fsa.sherpa.onnx.OnlineStream,
+        samples: FloatArray
+    ) {
+        stream.acceptWaveform(samples, 16000)
+        while (isReady(stream)) {
+            decode(stream)
+        }
+    }
+
+    private suspend fun handleWakeTriggered(
+        wakePhrase: String,
+        ringBuffer: AudioRingBuffer,
+        rec: AudioRecord,
+        isFloat: Boolean
+    ) {
+        val startNs = System.nanoTime()
+        _state.update {
+            it.copy(isListeningForCommand = true, statusText = "Wake: \"$wakePhrase\" — listening...")
+        }
+        updateNotification("Heard \"$wakePhrase\" — listening for command...")
+
+        val asr = recognizer ?: return
+        var asrStream: com.k2fsa.sherpa.onnx.OnlineStream? = null
+        val currentSettings = settingsStore.settings.value
+
+        try {
+            asrStream = asr.createStream()
+
+            // Feed the last 0.8s before/during wake word in case user spoke continuously
+            val preRoll = ringBuffer.snapshotLast(12800)
+            if (preRoll.isNotEmpty()) {
+                asrStream.acceptWaveform(preRoll, 16000)
+                while (asr.isReady(asrStream)) asr.decode(asrStream)
+            }
+
+            // Capture up to 3.0s of command audio or until ASR endpoint
+            val commandChunks = mutableListOf<FloatArray>()
+            val chunkSize = 1600
+            val floatChunk = FloatArray(chunkSize)
+            val shortChunk = ShortArray(chunkSize)
+            val maxChunks = 30 // 3.0s
+
+            for (i in 0 until maxChunks) {
+                val read = if (isFloat) {
+                    rec.read(floatChunk, 0, chunkSize, AudioRecord.READ_BLOCKING)
+                } else {
+                    rec.read(shortChunk, 0, chunkSize, AudioRecord.READ_BLOCKING)
+                }
+                if (read <= 0) break
+
+                val chunk = if (isFloat) {
+                    floatChunk.copyOf(read)
+                } else {
+                    FloatArray(read) { shortChunk[it] / 32768f }
+                }
+                commandChunks.add(chunk)
+                asrStream.acceptWaveform(chunk, 16000)
+                while (asr.isReady(asrStream)) asr.decode(asrStream)
+
+                if (asr.isEndpoint(asrStream) && i >= 6) {
+                    break
+                }
+            }
+
+            asrStream.inputFinished()
+            while (asr.isReady(asrStream)) asr.decode(asrStream)
+            val transcript = asr.getResult(asrStream).text.trim()
+
+            // Combine pre-wake audio (2.5s) + command audio for CAM++ speaker verification
+            val wakeAudio = ringBuffer.snapshotLast(40000)
+            val totalSize = wakeAudio.size + commandChunks.sumOf { it.size }
+            val verifyAudio = FloatArray(totalSize)
+            System.arraycopy(wakeAudio, 0, verifyAudio, 0, wakeAudio.size)
+            var offset = wakeAudio.size
+            for (c in commandChunks) {
+                System.arraycopy(c, 0, verifyAudio, offset, c.size)
+                offset += c.size
+            }
+
+            val verifyResult = pipeline.identify(verifyAudio, ownerThreshold = currentSettings.ownerThreshold)
+            val totalLatencyMs = (System.nanoTime() - startNs) / 1_000_000L
+
+            val matched = verifyResult.matchedSpeaker
+            val actionSummary = if (
+                (verifyResult.decision == DecisionEngine.Decision.OWNER ||
+                    verifyResult.decision == DecisionEngine.Decision.KNOWN) &&
+                matched != null
+            ) {
+                val aliases = db.commandAliasDao().getEnabled()
+                val cmd = CommandParser.parse(transcript, currentSettings.wakePhraseList(), aliases)
+                if (matched.canExecute(cmd)) {
+                    executor.execute(cmd, currentSettings.ttsFeedback)
+                } else {
+                    "DENIED (${matched.name} lacks permission for ${cmd.label})"
+                }
+            } else {
+                // Unknown / unverified user: silently ignore command (no execution, no TTS)
+                "IGNORED (Unknown voice, score=${String.format("%.2f", verifyResult.score)})"
+            }
+
+            db.auditLogDao().insert(
+                AuditLogEntity(
+                    wakePhrase = wakePhrase,
+                    transcript = transcript.ifEmpty { wakePhrase },
+                    speaker = verifyResult.displayName,
+                    decision = verifyResult.decision.name,
+                    score = verifyResult.score,
+                    actionExecuted = actionSummary,
+                    latencyMs = totalLatencyMs
+                )
+            )
+
+            _state.update {
+                it.copy(
+                    isListeningForCommand = false,
+                    statusText = "Listening (${currentSettings.wakePhraseList().firstOrNull() ?: "Arise"})",
+                    lastTranscript = transcript.ifEmpty { wakePhrase },
+                    lastAction = actionSummary
+                )
+            }
+            updateNotification("Last: $actionSummary")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val errSummary = "Error: ${e.message ?: "Command failed"}"
+            _state.update {
+                it.copy(
+                    isListeningForCommand = false,
+                    statusText = "Listening (${currentSettings.wakePhraseList().firstOrNull() ?: "Arise"})",
+                    lastAction = errSummary
+                )
+            }
+            updateNotification(errSummary)
+        } finally {
+            try { asrStream?.release() } catch (_: Exception) {}
+        }
+    }
+
+    private fun createAudioRecord(): AudioRecord? {
+        val sources = listOf(MediaRecorder.AudioSource.VOICE_RECOGNITION, MediaRecorder.AudioSource.MIC)
+        val encodings = listOf(AudioFormat.ENCODING_PCM_FLOAT to true, AudioFormat.ENCODING_PCM_16BIT to false)
+        for ((enc, isFloat) in encodings) {
+            val minBuf = AudioRecord.getMinBufferSize(16000, AudioFormat.CHANNEL_IN_MONO, enc)
+            if (minBuf <= 0) continue
+            val bytesPerSample = if (isFloat) 4 else 2
+            val bufBytes = maxOf(minBuf * 2, 16000 * bytesPerSample)
+            for (src in sources) {
+                val rec = AudioRecord(src, 16000, AudioFormat.CHANNEL_IN_MONO, enc, bufBytes)
+                if (rec.state == AudioRecord.STATE_INITIALIZED) return rec
+                rec.release()
+            }
+        }
+        return null
+    }
+
+    private fun stopGuard() {
+        listenJob?.cancel()
+        listenJob = null
+        _state.update { it.copy(isRunning = false, isListeningForCommand = false, statusText = "Stopped") }
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                "VoiceGate Background Guard",
+                NotificationManager.IMPORTANCE_LOW
+            ).apply {
+                description = "Keeps VoiceGate listening for your custom wake word"
+                setShowBadge(false)
+            }
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.createNotificationChannel(channel)
+        }
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onDestroy() {
+        listenJob?.cancel()
+        scope.cancel()
+        executor.release()
+        _state.update { it.copy(isRunning = false, isListeningForCommand = false, statusText = "Stopped") }
+        super.onDestroy()
+    }
+}
