@@ -7,6 +7,7 @@ sealed class VoiceCommand(val label: String, val requiresUnlock: Boolean) {
     data object LockScreen : VoiceCommand("Lock Screen", requiresUnlock = false)
     data class OpenApp(val appQuery: String) : VoiceCommand("Open $appQuery", requiresUnlock = true)
     data class CallContact(val target: String) : VoiceCommand("Call $target", requiresUnlock = true)
+    data class SendWhatsApp(val target: String, val message: String) : VoiceCommand("WhatsApp $target", requiresUnlock = true)
     data class Flashlight(val on: Boolean?) : VoiceCommand(
         when (on) { true -> "Flashlight On"; false -> "Flashlight Off"; null -> "Toggle Flashlight" },
         requiresUnlock = false
@@ -26,6 +27,7 @@ object ActionTypes {
     const val LOCK_SCREEN = "LOCK_SCREEN"
     const val OPEN_APP = "OPEN_APP"
     const val CALL_CONTACT = "CALL_CONTACT"
+    const val SEND_WHATSAPP = "SEND_WHATSAPP"
     const val FLASHLIGHT_TOGGLE = "FLASHLIGHT_TOGGLE"
     const val TAKE_SCREENSHOT = "TAKE_SCREENSHOT"
     const val MEDIA_PLAY_PAUSE = "MEDIA_PLAY_PAUSE"
@@ -36,6 +38,7 @@ object ActionTypes {
         LOCK_SCREEN to "Lock Screen",
         OPEN_APP to "Open App (payload = app name)",
         CALL_CONTACT to "Call Contact (payload = name/number)",
+        SEND_WHATSAPP to "WhatsApp Message (payload = name: message)",
         FLASHLIGHT_TOGGLE to "Toggle Flashlight",
         TAKE_SCREENSHOT to "Take Screenshot",
         MEDIA_PLAY_PAUSE to "Play / Pause Media",
@@ -107,6 +110,14 @@ object CommandParser {
                 if (target.isNotEmpty()) VoiceCommand.CallContact(target) else VoiceCommand.Unknown(rawTranscript)
             }
 
+            text.startsWith("send message to ") ||
+                text.startsWith("send whatsapp to ") ||
+                text.startsWith("send whatsapp message to ") ||
+                text.startsWith("whatsapp ") ||
+                text.startsWith("message ") -> {
+                parseWhatsAppCommand(text) ?: VoiceCommand.Unknown(rawTranscript)
+            }
+
             text.contains("flashlight on") || text.contains("torch on") -> VoiceCommand.Flashlight(true)
             text.contains("flashlight off") || text.contains("torch off") -> VoiceCommand.Flashlight(false)
             text.contains("flashlight") || text.contains("torch") -> VoiceCommand.Flashlight(null)
@@ -142,11 +153,46 @@ object CommandParser {
             .trim()
     }
 
+    private fun parseWhatsAppCommand(text: String): VoiceCommand.SendWhatsApp? {
+        val body = text
+            .removePrefix("send whatsapp message to ")
+            .removePrefix("send message to ")
+            .removePrefix("send whatsapp to ")
+            .removePrefix("whatsapp ")
+            .removePrefix("message ")
+            .trim()
+        if (body.isEmpty()) return null
+
+        val separators = listOf(" saying ", " that ", " message ", " text ")
+        for (sep in separators) {
+            val idx = body.indexOf(sep)
+            if (idx > 0) {
+                val target = body.substring(0, idx).trim()
+                val msg = body.substring(idx + sep.length).trim()
+                if (target.isNotEmpty() && msg.isNotEmpty()) {
+                    return VoiceCommand.SendWhatsApp(target, msg)
+                }
+            }
+        }
+
+        // Fallback: first word is contact name, rest is message (e.g. "whatsapp rahul hello bro")
+        val parts = body.split(" ", limit = 2)
+        if (parts.size == 2 && parts[0].isNotBlank() && parts[1].isNotBlank()) {
+            return VoiceCommand.SendWhatsApp(parts[0].trim(), parts[1].trim())
+        }
+        return null
+    }
+
     private fun fromAlias(alias: CommandAliasEntity): VoiceCommand = when (alias.actionType) {
         ActionTypes.UNLOCK -> VoiceCommand.Unlock
         ActionTypes.LOCK_SCREEN -> VoiceCommand.LockScreen
         ActionTypes.OPEN_APP -> VoiceCommand.OpenApp(alias.actionPayload)
         ActionTypes.CALL_CONTACT -> VoiceCommand.CallContact(alias.actionPayload)
+        ActionTypes.SEND_WHATSAPP -> {
+            val parts = alias.actionPayload.split(":", limit = 2)
+            if (parts.size == 2) VoiceCommand.SendWhatsApp(parts[0].trim(), parts[1].trim())
+            else VoiceCommand.SendWhatsApp(alias.actionPayload.trim(), "")
+        }
         ActionTypes.FLASHLIGHT_TOGGLE -> VoiceCommand.Flashlight(null)
         ActionTypes.TAKE_SCREENSHOT -> VoiceCommand.TakeScreenshot
         ActionTypes.MEDIA_PLAY_PAUSE -> VoiceCommand.MediaPlayPause

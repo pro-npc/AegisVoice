@@ -79,6 +79,11 @@ class DecisionAndCommandTest {
 
         val cmd3 = CommandParser.parse("Arise", wakes, aliases)
         assertTrue(cmd3 is VoiceCommand.Unlock)
+
+        val cmd4 = CommandParser.parse("send message to Rahul saying I am on my way", wakes, aliases)
+        assertTrue(cmd4 is VoiceCommand.SendWhatsApp)
+        assertEquals("rahul", (cmd4 as VoiceCommand.SendWhatsApp).target)
+        assertEquals("i am on way", cmd4.message)
     }
 
     @Test

@@ -144,6 +144,8 @@ class CommandExecutor(private val context: Context) {
 
             is VoiceCommand.CallContact -> callContactOrNumber(command.target, ttsEnabled)
 
+            is VoiceCommand.SendWhatsApp -> sendWhatsAppMessage(command.target, command.message, ttsEnabled)
+
             is VoiceCommand.Flashlight -> setFlashlight(command.on, ttsEnabled)
 
             is VoiceCommand.MediaPlayPause -> dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, "Toggled media")
@@ -232,6 +234,43 @@ class CommandExecutor(private val context: Context) {
             }
         } catch (e: Exception) {
             "Call failed: ${e.message}"
+        }
+    }
+
+    private fun sendWhatsAppMessage(target: String, message: String, ttsEnabled: Boolean): String {
+        val digitsOnly = target.replace(Regex("[^0-9+]"), "")
+        val number: String? = if (digitsOnly.length >= 3 && target.none { it.isLetter() }) {
+            digitsOnly
+        } else {
+            lookupContactNumber(target)?.number
+        }
+
+        if (number == null) {
+            speak("Contact $target not found", ttsEnabled)
+            return "Contact not found: $target"
+        }
+
+        val cleanPhone = number.replace(Regex("[^0-9]"), "")
+        val waPackage = listOf("com.whatsapp", "com.whatsapp.w4b").firstOrNull { pkg ->
+            try {
+                context.packageManager.getPackageInfo(pkg, 0)
+                true
+            } catch (_: Exception) {
+                false
+            }
+        } ?: return "WhatsApp is not installed"
+
+        return try {
+            val uri = Uri.parse("https://api.whatsapp.com/send?phone=$cleanPhone&text=${Uri.encode(message)}")
+            val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+                setPackage(waPackage)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+            speak("Opening WhatsApp for $target", ttsEnabled)
+            "WhatsApp ready for $target: \"$message\""
+        } catch (e: Exception) {
+            "WhatsApp failed: ${e.message}"
         }
     }
 

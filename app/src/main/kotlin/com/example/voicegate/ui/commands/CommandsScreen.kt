@@ -179,6 +179,7 @@ fun CommandsScreen(
                     Text("• \"Lock phone\" / \"Sleep\" — Lock screen instantly", color = Color(0xFF94A3B8), fontSize = 12.sp)
                     Text("• \"Alpha open YouTube\" — Unlock & open any app", color = Color(0xFF94A3B8), fontSize = 12.sp)
                     Text("• \"Alpha call Mom\" — Unlock & call contact/number", color = Color(0xFF94A3B8), fontSize = 12.sp)
+                    Text("• \"Send message to Rahul saying hello\" — Open WhatsApp chat with message", color = Color(0xFF94A3B8), fontSize = 12.sp)
                     Text("• \"Flashlight on/off\", \"Take screenshot\", \"Play / Next\"", color = Color(0xFF94A3B8), fontSize = 12.sp)
                     Text("• \"Silent\" / \"Vibrate\" / \"Ring\", \"Battery / Time\", \"Timer 5 minutes\"", color = Color(0xFF94A3B8), fontSize = 12.sp)
                 }
@@ -229,18 +230,31 @@ private fun AddAliasDialog(
                         }
                     }
                 }
-                if (selectedAction == ActionTypes.OPEN_APP || selectedAction == ActionTypes.CALL_CONTACT) {
+                if (selectedAction == ActionTypes.OPEN_APP ||
+                    selectedAction == ActionTypes.CALL_CONTACT ||
+                    selectedAction == ActionTypes.SEND_WHATSAPP
+                ) {
                     OutlinedTextField(
                         value = payload,
                         onValueChange = { payload = it },
-                        label = { Text(if (selectedAction == ActionTypes.OPEN_APP) "App Name" else "Contact or Number") },
+                        label = {
+                            Text(
+                                when (selectedAction) {
+                                    ActionTypes.OPEN_APP -> "App Name"
+                                    ActionTypes.SEND_WHATSAPP -> "Contact: Message (e.g. Mom: On my way)"
+                                    else -> "Contact or Number"
+                                }
+                            )
+                        },
                         singleLine = true
                     )
                 }
             }
         },
         confirmButton = {
-            val needsPayload = selectedAction == ActionTypes.OPEN_APP || selectedAction == ActionTypes.CALL_CONTACT
+            val needsPayload = selectedAction == ActionTypes.OPEN_APP ||
+                selectedAction == ActionTypes.CALL_CONTACT ||
+                selectedAction == ActionTypes.SEND_WHATSAPP
             Button(
                 onClick = { onSave(phrase, selectedAction, payload) },
                 enabled = phrase.isNotBlank() && (!needsPayload || payload.isNotBlank())

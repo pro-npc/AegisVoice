@@ -201,7 +201,7 @@ data class SpeakerInfo(
     fun canExecute(command: VoiceCommand): Boolean = when (command) {
         is VoiceCommand.Unlock -> canUnlock
         is VoiceCommand.OpenApp, is VoiceCommand.SetTimer -> canOpenApps
-        is VoiceCommand.CallContact -> canCall
+        is VoiceCommand.CallContact, is VoiceCommand.SendWhatsApp -> canCall
         is VoiceCommand.LockScreen,
         is VoiceCommand.Flashlight,
         is VoiceCommand.MediaPlayPause,
