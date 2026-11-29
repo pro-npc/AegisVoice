@@ -452,10 +452,9 @@ class VoiceGuardService : Service() {
 
             _state.update { it.copy(liveTranscript = transcript) }
 
-            // 3. Check for custom wake phrase
+            // 3. Check for custom wake phrase (optional unless requireWakePhrase is enabled)
             val matchedWake = findWakePhrase(transcript, wakePhrases)
-            if (matchedWake == null) {
-                // Owner spoke normal conversation without wake phrase -> don't execute, show live text
+            if (currentSettings.requireWakePhrase && matchedWake == null) {
                 _state.update {
                     it.copy(
                         isListeningForCommand = false,
@@ -466,9 +465,20 @@ class VoiceGuardService : Service() {
                 return
             }
 
-            // 4. Parse & Execute Command
+            // 4. Parse & Execute Command (ignore casual speech that doesn't match any command)
             val aliases = db.commandAliasDao().getEnabled()
             val cmd = CommandParser.parse(transcript, wakePhrases, aliases)
+            if (cmd is VoiceCommand.Unknown) {
+                _state.update {
+                    it.copy(
+                        isListeningForCommand = false,
+                        statusText = "Listening ($wName)",
+                        lastTranscript = transcript
+                    )
+                }
+                return
+            }
+
             val actionSummary = if (matched.canExecute(cmd)) {
                 executor.execute(cmd, currentSettings.ttsFeedback)
             } else {
@@ -478,7 +488,7 @@ class VoiceGuardService : Service() {
             val totalLatencyMs = (System.nanoTime() - startNs) / 1_000_000L
             db.auditLogDao().insert(
                 AuditLogEntity(
-                    wakePhrase = matchedWake,
+                    wakePhrase = matchedWake ?: "(direct)",
                     transcript = transcript,
                     speaker = verifyResult.displayName,
                     decision = verifyResult.decision.name,

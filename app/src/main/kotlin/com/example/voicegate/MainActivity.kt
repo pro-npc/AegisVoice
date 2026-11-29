@@ -179,6 +179,7 @@ fun VoiceGateApp(vm: VoiceGateViewModel = viewModel()) {
                     settings = settings,
                     aliases = aliases,
                     onSaveWakePhrases = vm::updateWakePhrases,
+                    onToggleRequireWake = vm::toggleRequireWakePhrase,
                     onAddAlias = vm::addAlias,
                     onToggleAlias = vm::toggleAlias,
                     onDeleteAlias = vm::deleteAlias

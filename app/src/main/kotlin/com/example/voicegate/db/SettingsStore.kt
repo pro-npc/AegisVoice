@@ -6,6 +6,7 @@ import kotlinx.coroutines.flow.asStateFlow
 
 data class VoiceGateSettings(
     val wakePhrases: String = "Arise, Alpha, Arise Alpha",
+    val requireWakePhrase: Boolean = false,
     val ownerThreshold: Float = 0.62f,
     val kwsThreshold: Float = 0.25f,
     val kwsScore: Float = 1.5f,
@@ -25,6 +26,7 @@ class SettingsStore(context: Context) {
 
     private fun load(): VoiceGateSettings = VoiceGateSettings(
         wakePhrases = prefs.getString("wake_phrases", "Arise, Alpha, Arise Alpha") ?: "Arise, Alpha, Arise Alpha",
+        requireWakePhrase = prefs.getBoolean("require_wake_phrase", false),
         ownerThreshold = prefs.getFloat("owner_threshold", 0.62f),
         kwsThreshold = prefs.getFloat("kws_threshold", 0.25f),
         kwsScore = prefs.getFloat("kws_score", 1.5f),
@@ -37,6 +39,7 @@ class SettingsStore(context: Context) {
         val next = transform(_settings.value)
         prefs.edit()
             .putString("wake_phrases", next.wakePhrases)
+            .putBoolean("require_wake_phrase", next.requireWakePhrase)
             .putFloat("owner_threshold", next.ownerThreshold)
             .putFloat("kws_threshold", next.kwsThreshold)
             .putFloat("kws_score", next.kwsScore)

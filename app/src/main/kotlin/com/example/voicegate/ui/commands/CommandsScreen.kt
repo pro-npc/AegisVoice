@@ -25,6 +25,7 @@ fun CommandsScreen(
     settings: VoiceGateSettings,
     aliases: List<CommandAliasEntity>,
     onSaveWakePhrases: (String) -> Unit,
+    onToggleRequireWake: (Boolean) -> Unit,
     onAddAlias: (String, String, String) -> Unit,
     onToggleAlias: (Int, Boolean) -> Unit,
     onDeleteAlias: (Int) -> Unit
@@ -73,6 +74,23 @@ fun CommandsScreen(
                             unfocusedBorderColor = Color(0xFF475569)
                         )
                     )
+                    Spacer(Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Require Wake Word", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                            Text(
+                                if (settings.requireWakePhrase) "Must say wake word before command"
+                                else "Optional: say \"open WhatsApp\" directly or \"Alpha open WhatsApp\"",
+                                color = Color(0xFF94A3B8),
+                                fontSize = 11.sp
+                            )
+                        }
+                        Switch(checked = settings.requireWakePhrase, onCheckedChange = onToggleRequireWake)
+                    }
                     Spacer(Modifier.height(10.dp))
                     Button(
                         onClick = { onSaveWakePhrases(wakeText) },

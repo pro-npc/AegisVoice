@@ -116,6 +116,19 @@ class UnlockAndExecuteActivity : ComponentActivity() {
         dismissKeyguardAndRun()
     }
 
+    override fun onResume() {
+        super.onResume()
+        val keyguard = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+        if (!keyguard.isKeyguardLocked) {
+            val cmd = pendingCommand
+            pendingCommand = null
+            if (cmd != null && cmd !is VoiceCommand.Unlock) {
+                executor.executeImmediate(cmd, settingsStore.settings.value.ttsFeedback)
+            }
+            finish()
+        }
+    }
+
     private fun dismissKeyguardAndRun() {
         val keyguard = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
         keyguard.requestDismissKeyguard(this, object : KeyguardManager.KeyguardDismissCallback() {

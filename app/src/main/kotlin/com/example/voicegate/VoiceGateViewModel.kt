@@ -93,6 +93,10 @@ class VoiceGateViewModel(app: Application) : AndroidViewModel(app) {
         VoiceGuardService.reload(getApplication())
     }
 
+    fun toggleRequireWakePhrase(require: Boolean) {
+        settingsStore.update { it.copy(requireWakePhrase = require) }
+    }
+
     fun updateOwnerThreshold(threshold: Float) {
         settingsStore.update { it.copy(ownerThreshold = threshold) }
     }
