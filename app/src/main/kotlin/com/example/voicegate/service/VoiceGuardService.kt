@@ -227,10 +227,13 @@ class VoiceGuardService : Service() {
                 pipeline.init()
                 guardVad = ModelManager.createVad(
                     this@VoiceGuardService,
-                    threshold = 0.30f,
-                    minSpeechDuration = 0.15f
+                    threshold = 0.18f,
+                    minSpeechDuration = 0.10f
                 )
-                recognizer = ModelManager.createOnlineRecognizer(this@VoiceGuardService)
+                recognizer = ModelManager.createOnlineRecognizer(
+                    this@VoiceGuardService,
+                    settingsStore.settings.value.wakePhraseList()
+                )
                 audioManager.registerAudioRecordingCallback(recordingCallback, null)
 
                 val ringBuffer = AudioRingBuffer(48000) // 3.0s at 16kHz
@@ -239,6 +242,7 @@ class VoiceGuardService : Service() {
                 val shortChunk = ShortArray(chunkSize)
                 var isFloat = true
                 var speechHangoverFrames = 0
+                var wasSpeechActive = false
                 var wasSpeakingTts = false
                 val vadBuf = FloatArray(512)
                 var vadCarry = FloatArray(0)
@@ -292,7 +296,7 @@ class VoiceGuardService : Service() {
                             releaseMic()
                             ringBuffer.clear()
                             guardVad.reset()
-                            recognizer!!.reset(asrStream)
+                            asrStream?.let { recognizer!!.reset(it) }
                             vadCarry = FloatArray(0)
                             speechHangoverFrames = 0
                             _state.update {
@@ -319,7 +323,14 @@ class VoiceGuardService : Service() {
 
                     if (reloadRequested.getAndSet(false)) {
                         pipeline.reloadCache()
-                        val w = settingsStore.settings.value.wakePhraseList().firstOrNull() ?: "Arise"
+                        val wList = settingsStore.settings.value.wakePhraseList()
+                        try {
+                            asrStream?.release()
+                            recognizer?.release()
+                            recognizer = ModelManager.createOnlineRecognizer(this@VoiceGuardService, wList)
+                            asrStream = recognizer!!.createStream()
+                        } catch (_: Exception) {}
+                        val w = wList.firstOrNull() ?: "Arise"
                         _state.update { it.copy(statusText = "Listening ($w)") }
                     }
 
@@ -345,7 +356,7 @@ class VoiceGuardService : Service() {
                         wasSpeakingTts = false
                         ringBuffer.clear()
                         guardVad.reset()
-                        recognizer!!.reset(asrStream)
+                        asrStream?.let { recognizer!!.reset(it) }
                         vadCarry = FloatArray(0)
                         speechHangoverFrames = 0
                         continue
@@ -353,8 +364,11 @@ class VoiceGuardService : Service() {
 
                     ringBuffer.write(samples, read)
 
+                    // Gentle live gain conditioning for normal-volume arm's-length speech
+                    val boosted = boostForAsr(samples)
+
                     // Stage 0: Silero VAD gate (keeps ASR asleep during silence)
-                    val combinedVad = if (vadCarry.isEmpty()) samples else vadCarry + samples
+                    val combinedVad = if (vadCarry.isEmpty()) boosted else vadCarry + boosted
                     var vIdx = 0
                     while (vIdx + 512 <= combinedVad.size) {
                         System.arraycopy(combinedVad, vIdx, vadBuf, 0, 512)
@@ -369,7 +383,7 @@ class VoiceGuardService : Service() {
                     }
 
                     if (guardVad.isSpeechDetected()) {
-                        speechHangoverFrames = 14 // 1.4s hangover
+                        speechHangoverFrames = 16 // 1.6s hangover
                     } else if (speechHangoverFrames > 0) {
                         speechHangoverFrames--
                     }
@@ -380,7 +394,8 @@ class VoiceGuardService : Service() {
                     }
 
                     if (!speechNow) {
-                        recognizer!!.reset(asrStream)
+                        wasSpeechActive = false
+                        asrStream?.let { recognizer!!.reset(it) }
                         if (_state.value.liveTranscript.isNotEmpty()) {
                             _state.update { it.copy(liveTranscript = "") }
                         }
@@ -389,10 +404,22 @@ class VoiceGuardService : Service() {
 
                     // Stage 1: Streaming ASR watches speech for custom wake phrase
                     val asr = recognizer!!
-                    asrStream.acceptWaveform(samples, 16000)
-                    while (asr.isReady(asrStream)) asr.decode(asrStream)
+                    val activeAsrStream = asrStream ?: continue
+                    if (!wasSpeechActive) {
+                        wasSpeechActive = true
+                        // Feed 0.8s pre-roll so the start of the wake word is never chopped off
+                        val preRoll = ringBuffer.snapshotLast(12800)
+                        if (preRoll.size > read) {
+                            val preSlice = boostForAsr(preRoll.copyOfRange(0, preRoll.size - read))
+                            activeAsrStream.acceptWaveform(preSlice, 16000)
+                            while (asr.isReady(activeAsrStream)) asr.decode(activeAsrStream)
+                        }
+                    }
 
-                    val partialText = asr.getResult(asrStream).text.trim()
+                    activeAsrStream.acceptWaveform(boosted, 16000)
+                    while (asr.isReady(activeAsrStream)) asr.decode(activeAsrStream)
+
+                    val partialText = asr.getResult(activeAsrStream).text.trim()
                     if (partialText != _state.value.liveTranscript) {
                         _state.update { it.copy(liveTranscript = partialText) }
                     }
@@ -403,18 +430,19 @@ class VoiceGuardService : Service() {
                         handleWakeTriggered(
                             wakePhrase = matchedWake,
                             initialTranscript = partialText,
-                            asrStream = asrStream,
+                            asrStream = activeAsrStream,
                             ringBuffer = ringBuffer,
                             rec = activeRec,
                             isFloat = isFloat
                         )
-                        asr.reset(asrStream)
+                        asr.reset(activeAsrStream)
                         ringBuffer.clear()
                         guardVad.reset()
                         vadCarry = FloatArray(0)
                         speechHangoverFrames = 0
-                    } else if (asr.isEndpoint(asrStream)) {
-                        asr.reset(asrStream)
+                        wasSpeechActive = false
+                    } else if (asr.isEndpoint(activeAsrStream)) {
+                        asr.reset(activeAsrStream)
                     }
                 }
             } catch (e: CancellationException) {
@@ -439,6 +467,17 @@ class VoiceGuardService : Service() {
                 recognizer = null
             }
         }
+    }
+
+    private fun boostForAsr(samples: FloatArray): FloatArray {
+        if (samples.isEmpty()) return samples
+        var sumSq = 0.0
+        for (s in samples) sumSq += s * s
+        val rms = kotlin.math.sqrt((sumSq / samples.size).toFloat())
+        if (rms < 0.002f) return samples
+        val gain = (0.08f / rms).coerceIn(1.0f, 4.0f)
+        if (gain <= 1.05f) return samples
+        return FloatArray(samples.size) { (samples[it] * gain).coerceIn(-0.95f, 0.95f) }
     }
 
     private fun findWakePhrase(text: String, wakePhrases: List<String>): String? {

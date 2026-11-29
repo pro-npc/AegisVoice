@@ -9,22 +9,22 @@ import java.io.FileOutputStream
  * Manages ONNX model extraction and sherpa-onnx engine instantiation:
  * - CAM++ Speaker Embedding Extractor
  * - Silero VAD
- * - Zipformer KeywordSpotter (customizable wake phrases)
- * - Streaming Zipformer English ASR (OnlineRecognizer)
+ * - Streaming Zipformer English ASR (OnlineRecognizer with hotword boosting)
  */
 object ModelManager {
     private const val EMBEDDING_MODEL = "3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx"
     private const val VAD_MODEL = "silero_vad.onnx"
 
-    private const val KWS_ENCODER = "kws/encoder.onnx"
-    private const val KWS_DECODER = "kws/decoder.onnx"
-    private const val KWS_JOINER = "kws/joiner.onnx"
-    private const val KWS_TOKENS = "kws/tokens.txt"
-
     private const val ASR_ENCODER = "asr/encoder.onnx"
     private const val ASR_DECODER = "asr/decoder.onnx"
     private const val ASR_JOINER = "asr/joiner.onnx"
     private const val ASR_TOKENS = "asr/tokens.txt"
+
+    private val CORE_COMMAND_HOTWORDS = listOf(
+        "open", "unlock", "lock", "call", "flashlight", "torch",
+        "screenshot", "youtube", "whatsapp", "camera", "chrome",
+        "silent", "vibrate", "battery", "timer", "pause", "next"
+    )
 
     private fun copyAsset(context: Context, assetPath: String): String {
         val outFile = File(context.filesDir, assetPath)
@@ -70,53 +70,21 @@ object ModelManager {
         return Vad(assetManager = null, config = vadConfig)
     }
 
-    fun createKeywordSpotter(
+    fun createOnlineRecognizer(
         context: Context,
-        wakePhrases: List<String>,
-        keywordsScore: Float = 1.5f,
-        keywordsThreshold: Float = 0.25f
-    ): KeywordSpotter {
-        val encoder = copyAsset(context, KWS_ENCODER)
-        val decoder = copyAsset(context, KWS_DECODER)
-        val joiner = copyAsset(context, KWS_JOINER)
-        val tokens = copyAsset(context, KWS_TOKENS)
-
-        val tokenizer = BpeTokenizer(File(tokens))
-        val keywordsFile = tokenizer.buildKeywordsFile(
-            wakePhrases,
-            File(context.filesDir, "kws/custom_keywords.txt")
-        )
-
-        val transducer = OnlineTransducerModelConfig(
-            encoder = encoder,
-            decoder = decoder,
-            joiner = joiner
-        )
-        val modelConfig = OnlineModelConfig(
-            transducer = transducer,
-            tokens = tokens,
-            numThreads = 2,
-            debug = false,
-            provider = "cpu",
-            modelType = "zipformer2"
-        )
-        val kwsConfig = KeywordSpotterConfig(
-            featConfig = FeatureConfig(sampleRate = 16000, featureDim = 80),
-            modelConfig = modelConfig,
-            maxActivePaths = 4,
-            keywordsFile = keywordsFile.absolutePath,
-            keywordsScore = keywordsScore,
-            keywordsThreshold = keywordsThreshold,
-            numTrailingBlanks = 2
-        )
-        return KeywordSpotter(assetManager = null, config = kwsConfig)
-    }
-
-    fun createOnlineRecognizer(context: Context): OnlineRecognizer {
+        wakePhrases: List<String> = listOf("Arise", "Alpha", "Arise Alpha")
+    ): OnlineRecognizer {
         val encoder = copyAsset(context, ASR_ENCODER)
         val decoder = copyAsset(context, ASR_DECODER)
         val joiner = copyAsset(context, ASR_JOINER)
         val tokens = copyAsset(context, ASR_TOKENS)
+
+        val tokenizer = BpeTokenizer(File(tokens), lowercase = true)
+        val allHotwords = (wakePhrases + CORE_COMMAND_HOTWORDS).distinct()
+        val hotwordsFile = tokenizer.buildHotwordsFile(
+            allHotwords,
+            File(context.filesDir, "asr/hotwords.txt")
+        )
 
         val transducer = OnlineTransducerModelConfig(
             encoder = encoder,
@@ -132,17 +100,19 @@ object ModelManager {
             modelType = ""
         )
         val endpointConfig = EndpointConfig(
-            rule1 = EndpointRule(mustContainNonSilence = false, minTrailingSilence = 2.0f, minUtteranceLength = 0.0f),
-            rule2 = EndpointRule(mustContainNonSilence = true, minTrailingSilence = 0.7f, minUtteranceLength = 0.0f),
-            rule3 = EndpointRule(mustContainNonSilence = false, minTrailingSilence = 0.0f, minUtteranceLength = 10.0f)
+            rule1 = EndpointRule(mustContainNonSilence = false, minTrailingSilence = 2.4f, minUtteranceLength = 0.0f),
+            rule2 = EndpointRule(mustContainNonSilence = true, minTrailingSilence = 0.9f, minUtteranceLength = 0.0f),
+            rule3 = EndpointRule(mustContainNonSilence = false, minTrailingSilence = 0.0f, minUtteranceLength = 12.0f)
         )
         val recConfig = OnlineRecognizerConfig(
             featConfig = FeatureConfig(sampleRate = 16000, featureDim = 80),
             modelConfig = modelConfig,
             endpointConfig = endpointConfig,
             enableEndpoint = true,
-            decodingMethod = "greedy_search",
-            maxActivePaths = 4
+            decodingMethod = "modified_beam_search",
+            maxActivePaths = 4,
+            hotwordsFile = hotwordsFile.absolutePath,
+            hotwordsScore = 2.5f
         )
         return OnlineRecognizer(assetManager = null, config = recConfig)
     }

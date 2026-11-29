@@ -3,11 +3,10 @@ package com.example.voicegate.engine
 import java.io.File
 
 /**
- * Greedy SentencePiece-style subword tokenizer using sherpa-onnx kws/tokens.txt.
- * Converts arbitrary English wake phrases (e.g. "Arise Alpha") into KWS token lines:
- *   "▁A R I S E ▁AL PH A @Arise Alpha"
+ * Greedy SentencePiece-style subword tokenizer using sherpa-onnx tokens.txt.
+ * Generates hotwords.txt lines for OnlineRecognizer (lowercase tokens, no @label).
  */
-class BpeTokenizer(tokensFile: File) {
+class BpeTokenizer(tokensFile: File, private val lowercase: Boolean = true) {
 
     private val vocab: Set<String>
     private val maxTokenLen: Int
@@ -27,12 +26,13 @@ class BpeTokenizer(tokensFile: File) {
     }
 
     fun tokenizePhrase(phrase: String): String? {
-        val words = phrase.trim().uppercase().split(Regex("\\s+")).filter { it.isNotEmpty() }
+        val cased = if (lowercase) phrase.trim().lowercase() else phrase.trim().uppercase()
+        val words = cased.split(Regex("\\s+")).filter { it.isNotEmpty() }
         if (words.isEmpty()) return null
 
         val outTokens = mutableListOf<String>()
         for (word in words) {
-            val cleaned = word.replace(Regex("[^A-Z']"), "")
+            val cleaned = word.replace(Regex(if (lowercase) "[^a-z']" else "[^A-Z']"), "")
             if (cleaned.isEmpty()) continue
             val prefixed = "\u2581$cleaned" // SentencePiece '▁'
             var i = 0
@@ -50,19 +50,17 @@ class BpeTokenizer(tokensFile: File) {
                     outTokens.add(matched)
                     i += matched.length
                 } else {
-                    // Skip unknown char (or '▁' if missing)
                     i += 1
                 }
             }
         }
         if (outTokens.isEmpty()) return null
-        return "${outTokens.joinToString(" ")} @${phrase.trim()}"
+        return outTokens.joinToString(" ")
     }
 
-    fun buildKeywordsFile(phrases: List<String>, outFile: File): File {
-        val lines = phrases.mapNotNull { tokenizePhrase(it) }
-        val finalLines = if (lines.isNotEmpty()) lines else listOfNotNull(tokenizePhrase("Arise"))
-        outFile.writeText(finalLines.joinToString("\n") + "\n")
+    fun buildHotwordsFile(phrases: List<String>, outFile: File): File {
+        val lines = phrases.mapNotNull { tokenizePhrase(it) }.distinct()
+        outFile.writeText(if (lines.isEmpty()) "" else lines.joinToString("\n") + "\n")
         return outFile
     }
 }
