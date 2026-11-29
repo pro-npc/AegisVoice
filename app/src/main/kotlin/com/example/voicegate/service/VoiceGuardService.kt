@@ -22,8 +22,7 @@ import com.example.voicegate.db.AuditLogEntity
 import com.example.voicegate.db.SettingsStore
 import com.example.voicegate.db.VoiceGateDatabase
 import com.example.voicegate.engine.*
-import com.k2fsa.sherpa.onnx.OnlineRecognizer
-import com.k2fsa.sherpa.onnx.OnlineStream
+import com.k2fsa.sherpa.onnx.OfflineRecognizer
 import com.k2fsa.sherpa.onnx.Vad
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -90,7 +89,7 @@ class VoiceGuardService : Service() {
     private lateinit var pipeline: VoiceGatePipeline
     private lateinit var executor: CommandExecutor
 
-    private var recognizer: OnlineRecognizer? = null
+    private var whisper: OfflineRecognizer? = null
     private var wakeLock: PowerManager.WakeLock? = null
 
     override fun onCreate() {
@@ -200,7 +199,6 @@ class VoiceGuardService : Service() {
         listenJob = scope.launch {
             var rec: AudioRecord? = null
             var guardVad: Vad? = null
-            var asrStream: OnlineStream? = null
             val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
             val micYielded = AtomicBoolean(false)
             val ownSessionId = AtomicInteger(-1)
@@ -223,31 +221,24 @@ class VoiceGuardService : Service() {
             }
 
             try {
-                _state.update { it.copy(isRunning = true, statusText = "Initializing models...") }
+                _state.update { it.copy(isRunning = true, statusText = "Initializing Whisper & CAM++...") }
                 pipeline.init()
                 guardVad = ModelManager.createVad(
                     this@VoiceGuardService,
-                    threshold = 0.18f,
-                    minSpeechDuration = 0.10f
+                    threshold = 0.22f,
+                    minSpeechDuration = 0.15f,
+                    minSilenceDuration = 0.45f
                 )
-                recognizer = ModelManager.createOnlineRecognizer(
-                    this@VoiceGuardService,
-                    settingsStore.settings.value.wakePhraseList()
-                )
+                whisper = ModelManager.createWhisperRecognizer(this@VoiceGuardService)
                 audioManager.registerAudioRecordingCallback(recordingCallback, null)
 
-                val ringBuffer = AudioRingBuffer(48000) // 3.0s at 16kHz
                 val chunkSize = 1600 // 100ms
                 val floatChunk = FloatArray(chunkSize)
                 val shortChunk = ShortArray(chunkSize)
                 var isFloat = true
-                var speechHangoverFrames = 0
-                var wasSpeechActive = false
                 var wasSpeakingTts = false
                 val vadBuf = FloatArray(512)
                 var vadCarry = FloatArray(0)
-
-                asrStream = recognizer!!.createStream()
 
                 fun openMicIfNeeded(): Boolean {
                     if (rec != null) return true
@@ -284,7 +275,6 @@ class VoiceGuardService : Service() {
                 }
 
                 while (isActive) {
-                    // Yield mic cleanly if a call or another recording app (Camera, WhatsApp, etc.) is active
                     if (isOtherAudioActive(audioManager.activeRecordingConfigurations)) {
                         micYielded.set(true)
                     } else if (micYielded.get()) {
@@ -294,11 +284,8 @@ class VoiceGuardService : Service() {
                     if (micYielded.get()) {
                         if (rec != null) {
                             releaseMic()
-                            ringBuffer.clear()
                             guardVad.reset()
-                            asrStream?.let { recognizer!!.reset(it) }
                             vadCarry = FloatArray(0)
-                            speechHangoverFrames = 0
                             _state.update {
                                 it.copy(
                                     isSpeechActive = false,
@@ -323,14 +310,7 @@ class VoiceGuardService : Service() {
 
                     if (reloadRequested.getAndSet(false)) {
                         pipeline.reloadCache()
-                        val wList = settingsStore.settings.value.wakePhraseList()
-                        try {
-                            asrStream?.release()
-                            recognizer?.release()
-                            recognizer = ModelManager.createOnlineRecognizer(this@VoiceGuardService, wList)
-                            asrStream = recognizer!!.createStream()
-                        } catch (_: Exception) {}
-                        val w = wList.firstOrNull() ?: "Arise"
+                        val w = settingsStore.settings.value.wakePhraseList().firstOrNull() ?: "Arise"
                         _state.update { it.copy(statusText = "Listening ($w)") }
                     }
 
@@ -342,7 +322,7 @@ class VoiceGuardService : Service() {
                     }
                     if (read <= 0) continue
 
-                    val samples = if (isFloat) {
+                    val rawSamples = if (isFloat) {
                         floatChunk.copyOf(read)
                     } else {
                         FloatArray(read) { shortChunk[it] / 32768f }
@@ -354,26 +334,20 @@ class VoiceGuardService : Service() {
                         continue
                     } else if (wasSpeakingTts) {
                         wasSpeakingTts = false
-                        ringBuffer.clear()
                         guardVad.reset()
-                        asrStream?.let { recognizer!!.reset(it) }
                         vadCarry = FloatArray(0)
-                        speechHangoverFrames = 0
                         continue
                     }
 
-                    ringBuffer.write(samples, read)
+                    // Gentle gain boost for normal-volume arm's-length speech
+                    val boosted = boostForAsr(rawSamples)
 
-                    // Gentle live gain conditioning for normal-volume arm's-length speech
-                    val boosted = boostForAsr(samples)
-
-                    // Stage 0: Silero VAD gate (keeps ASR asleep during silence)
+                    // Feed Silero VAD (utterance segmentation)
                     val combinedVad = if (vadCarry.isEmpty()) boosted else vadCarry + boosted
                     var vIdx = 0
                     while (vIdx + 512 <= combinedVad.size) {
                         System.arraycopy(combinedVad, vIdx, vadBuf, 0, 512)
                         guardVad.acceptWaveform(vadBuf)
-                        while (!guardVad.empty()) guardVad.pop()
                         vIdx += 512
                     }
                     vadCarry = if (vIdx < combinedVad.size) {
@@ -382,67 +356,18 @@ class VoiceGuardService : Service() {
                         FloatArray(0)
                     }
 
-                    if (guardVad.isSpeechDetected()) {
-                        speechHangoverFrames = 16 // 1.6s hangover
-                    } else if (speechHangoverFrames > 0) {
-                        speechHangoverFrames--
+                    val speakingNow = guardVad.isSpeechDetected()
+                    if (_state.value.isSpeechActive != speakingNow) {
+                        _state.update { it.copy(isSpeechActive = speakingNow) }
                     }
 
-                    val speechNow = speechHangoverFrames > 0
-                    if (_state.value.isSpeechActive != speechNow) {
-                        _state.update { it.copy(isSpeechActive = speechNow) }
-                    }
-
-                    if (!speechNow) {
-                        wasSpeechActive = false
-                        asrStream?.let { recognizer!!.reset(it) }
-                        if (_state.value.liveTranscript.isNotEmpty()) {
-                            _state.update { it.copy(liveTranscript = "") }
+                    // Process each complete speech segment emitted by Silero VAD
+                    while (!guardVad.empty()) {
+                        val segment = guardVad.front().samples
+                        guardVad.pop()
+                        if (segment.size >= 8000) { // >= 0.5s speech
+                            processSpeechSegment(segment)
                         }
-                        continue
-                    }
-
-                    // Stage 1: Streaming ASR watches speech for custom wake phrase
-                    val asr = recognizer!!
-                    val activeAsrStream = asrStream ?: continue
-                    if (!wasSpeechActive) {
-                        wasSpeechActive = true
-                        // Feed 0.8s pre-roll so the start of the wake word is never chopped off
-                        val preRoll = ringBuffer.snapshotLast(12800)
-                        if (preRoll.size > read) {
-                            val preSlice = boostForAsr(preRoll.copyOfRange(0, preRoll.size - read))
-                            activeAsrStream.acceptWaveform(preSlice, 16000)
-                            while (asr.isReady(activeAsrStream)) asr.decode(activeAsrStream)
-                        }
-                    }
-
-                    activeAsrStream.acceptWaveform(boosted, 16000)
-                    while (asr.isReady(activeAsrStream)) asr.decode(activeAsrStream)
-
-                    val partialText = asr.getResult(activeAsrStream).text.trim()
-                    if (partialText != _state.value.liveTranscript) {
-                        _state.update { it.copy(liveTranscript = partialText) }
-                    }
-                    val matchedWake = findWakePhrase(partialText, settingsStore.settings.value.wakePhraseList())
-
-                    if (matchedWake != null) {
-                        // Stage 2: Wake phrase heard! Finish capturing command until endpoint, then verify Owner
-                        handleWakeTriggered(
-                            wakePhrase = matchedWake,
-                            initialTranscript = partialText,
-                            asrStream = activeAsrStream,
-                            ringBuffer = ringBuffer,
-                            rec = activeRec,
-                            isFloat = isFloat
-                        )
-                        asr.reset(activeAsrStream)
-                        ringBuffer.clear()
-                        guardVad.reset()
-                        vadCarry = FloatArray(0)
-                        speechHangoverFrames = 0
-                        wasSpeechActive = false
-                    } else if (asr.isEndpoint(activeAsrStream)) {
-                        asr.reset(activeAsrStream)
                     }
                 }
             } catch (e: CancellationException) {
@@ -461,12 +386,136 @@ class VoiceGuardService : Service() {
                 try { audioManager.unregisterAudioRecordingCallback(recordingCallback) } catch (_: Exception) {}
                 try { rec?.stop() } catch (_: Exception) {}
                 try { rec?.release() } catch (_: Exception) {}
-                try { asrStream?.release() } catch (_: Exception) {}
                 try { guardVad?.release() } catch (_: Exception) {}
-                try { recognizer?.release() } catch (_: Exception) {}
-                recognizer = null
+                try { whisper?.release() } catch (_: Exception) {}
+                whisper = null
             }
         }
+    }
+
+    private suspend fun processSpeechSegment(segmentSamples: FloatArray) {
+        val startNs = System.nanoTime()
+        val currentSettings = settingsStore.settings.value
+        val wakePhrases = currentSettings.wakePhraseList()
+        val wName = wakePhrases.firstOrNull() ?: "Arise"
+
+        _state.update { it.copy(isListeningForCommand = true, statusText = "Verifying & transcribing...") }
+
+        try {
+            // 1. Verify Speaker FIRST with CAM++ (~60 ms)
+            val verifyResult = pipeline.identify(segmentSamples, ownerThreshold = currentSettings.ownerThreshold)
+            val matched = verifyResult.matchedSpeaker
+
+            if ((verifyResult.decision != DecisionEngine.Decision.OWNER &&
+                    verifyResult.decision != DecisionEngine.Decision.KNOWN) ||
+                matched == null
+            ) {
+                // Unknown / unverified voice -> silently ignore, skip Whisper!
+                val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+                val actionSummary = "IGNORED (Unknown voice, score=${String.format("%.2f", verifyResult.score)})"
+                db.auditLogDao().insert(
+                    AuditLogEntity(
+                        wakePhrase = wName,
+                        transcript = "(unverified speech)",
+                        speaker = "Unknown",
+                        decision = verifyResult.decision.name,
+                        score = verifyResult.score,
+                        actionExecuted = actionSummary,
+                        latencyMs = elapsedMs
+                    )
+                )
+                _state.update {
+                    it.copy(
+                        isListeningForCommand = false,
+                        statusText = "Listening ($wName)",
+                        lastAction = actionSummary
+                    )
+                }
+                return
+            }
+
+            // 2. Transcribe with Offline Whisper tiny.en (~200-350 ms)
+            val rec = whisper ?: return
+            val stream = rec.createStream()
+            val transcript = try {
+                stream.acceptWaveform(segmentSamples, 16000)
+                rec.decode(stream)
+                cleanWhisperText(rec.getResult(stream).text)
+            } finally {
+                stream.release()
+            }
+
+            if (transcript.isBlank()) {
+                _state.update { it.copy(isListeningForCommand = false, statusText = "Listening ($wName)") }
+                return
+            }
+
+            _state.update { it.copy(liveTranscript = transcript) }
+
+            // 3. Check for custom wake phrase
+            val matchedWake = findWakePhrase(transcript, wakePhrases)
+            if (matchedWake == null) {
+                // Owner spoke normal conversation without wake phrase -> don't execute, show live text
+                _state.update {
+                    it.copy(
+                        isListeningForCommand = false,
+                        statusText = "Listening ($wName)",
+                        lastTranscript = transcript
+                    )
+                }
+                return
+            }
+
+            // 4. Parse & Execute Command
+            val aliases = db.commandAliasDao().getEnabled()
+            val cmd = CommandParser.parse(transcript, wakePhrases, aliases)
+            val actionSummary = if (matched.canExecute(cmd)) {
+                executor.execute(cmd, currentSettings.ttsFeedback)
+            } else {
+                "DENIED (${matched.name} lacks permission for ${cmd.label})"
+            }
+
+            val totalLatencyMs = (System.nanoTime() - startNs) / 1_000_000L
+            db.auditLogDao().insert(
+                AuditLogEntity(
+                    wakePhrase = matchedWake,
+                    transcript = transcript,
+                    speaker = verifyResult.displayName,
+                    decision = verifyResult.decision.name,
+                    score = verifyResult.score,
+                    actionExecuted = actionSummary,
+                    latencyMs = totalLatencyMs
+                )
+            )
+
+            _state.update {
+                it.copy(
+                    isListeningForCommand = false,
+                    statusText = "Listening ($wName)",
+                    lastTranscript = transcript,
+                    lastAction = actionSummary
+                )
+            }
+            updateNotification("Last: $actionSummary")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val errSummary = "Error: ${e.message ?: "Command failed"}"
+            _state.update {
+                it.copy(
+                    isListeningForCommand = false,
+                    statusText = "Listening ($wName)",
+                    lastAction = errSummary
+                )
+            }
+            updateNotification(errSummary)
+        }
+    }
+
+    private fun cleanWhisperText(raw: String): String {
+        return raw.replace(Regex("\\[.*?\\]|\\(.*?\\)"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
     }
 
     private fun boostForAsr(samples: FloatArray): FloatArray {
@@ -492,7 +541,6 @@ class VoiceGuardService : Service() {
             val pNoSpace = p.replace(" ", "")
             if (lower.contains(p) || noSpace.contains(pNoSpace)) return phrase.trim()
 
-            // Fuzzy single-word / bigram match for ASR variations (e.g. "arises"->"arise", "alfa"->"alpha")
             if (pNoSpace.length >= 4) {
                 for (w in words) {
                     if (levenshteinSim(w, pNoSpace) >= 0.78f) return phrase.trim()
@@ -521,123 +569,6 @@ class VoiceGuardService : Service() {
             }
         }
         return 1f - (dp[b.length].toFloat() / maxLen)
-    }
-
-    private suspend fun handleWakeTriggered(
-        wakePhrase: String,
-        initialTranscript: String,
-        asrStream: OnlineStream,
-        ringBuffer: AudioRingBuffer,
-        rec: AudioRecord,
-        isFloat: Boolean
-    ) {
-        val startNs = System.nanoTime()
-        _state.update {
-            it.copy(isListeningForCommand = true, statusText = "Wake: \"$wakePhrase\" — listening...")
-        }
-        updateNotification("Heard \"$wakePhrase\" — listening for command...")
-
-        val asr = recognizer ?: return
-        val currentSettings = settingsStore.settings.value
-
-        try {
-            val commandChunks = mutableListOf<FloatArray>()
-            val chunkSize = 1600
-            val floatChunk = FloatArray(chunkSize)
-            val shortChunk = ShortArray(chunkSize)
-            val maxChunks = 25 // up to 2.5s more for command
-
-            if (!asr.isEndpoint(asrStream)) {
-                for (i in 0 until maxChunks) {
-                    val read = if (isFloat) {
-                        rec.read(floatChunk, 0, chunkSize, AudioRecord.READ_BLOCKING)
-                    } else {
-                        rec.read(shortChunk, 0, chunkSize, AudioRecord.READ_BLOCKING)
-                    }
-                    if (read <= 0) break
-
-                    val chunk = if (isFloat) {
-                        floatChunk.copyOf(read)
-                    } else {
-                        FloatArray(read) { shortChunk[it] / 32768f }
-                    }
-                    commandChunks.add(chunk)
-                    asrStream.acceptWaveform(chunk, 16000)
-                    while (asr.isReady(asrStream)) asr.decode(asrStream)
-
-                    if (asr.isEndpoint(asrStream) && i >= 4) {
-                        break
-                    }
-                }
-            }
-
-            val transcript = asr.getResult(asrStream).text.trim().ifEmpty { initialTranscript }
-
-            // Combine ring buffer (2.5s wake audio) + command audio for CAM++ speaker verification
-            val wakeAudio = ringBuffer.snapshotLast(40000)
-            val totalSize = wakeAudio.size + commandChunks.sumOf { it.size }
-            val verifyAudio = FloatArray(totalSize)
-            System.arraycopy(wakeAudio, 0, verifyAudio, 0, wakeAudio.size)
-            var offset = wakeAudio.size
-            for (c in commandChunks) {
-                System.arraycopy(c, 0, verifyAudio, offset, c.size)
-                offset += c.size
-            }
-
-            val verifyResult = pipeline.identify(verifyAudio, ownerThreshold = currentSettings.ownerThreshold)
-            val totalLatencyMs = (System.nanoTime() - startNs) / 1_000_000L
-
-            val matched = verifyResult.matchedSpeaker
-            val actionSummary = if (
-                (verifyResult.decision == DecisionEngine.Decision.OWNER ||
-                    verifyResult.decision == DecisionEngine.Decision.KNOWN) &&
-                matched != null
-            ) {
-                val aliases = db.commandAliasDao().getEnabled()
-                val cmd = CommandParser.parse(transcript, currentSettings.wakePhraseList(), aliases)
-                if (matched.canExecute(cmd)) {
-                    executor.execute(cmd, currentSettings.ttsFeedback)
-                } else {
-                    "DENIED (${matched.name} lacks permission for ${cmd.label})"
-                }
-            } else {
-                "IGNORED (Unknown voice, score=${String.format("%.2f", verifyResult.score)})"
-            }
-
-            db.auditLogDao().insert(
-                AuditLogEntity(
-                    wakePhrase = wakePhrase,
-                    transcript = transcript.ifEmpty { wakePhrase },
-                    speaker = verifyResult.displayName,
-                    decision = verifyResult.decision.name,
-                    score = verifyResult.score,
-                    actionExecuted = actionSummary,
-                    latencyMs = totalLatencyMs
-                )
-            )
-
-            _state.update {
-                it.copy(
-                    isListeningForCommand = false,
-                    statusText = "Listening (${currentSettings.wakePhraseList().firstOrNull() ?: "Arise"})",
-                    lastTranscript = transcript.ifEmpty { wakePhrase },
-                    lastAction = actionSummary
-                )
-            }
-            updateNotification("Last: $actionSummary")
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            val errSummary = "Error: ${e.message ?: "Command failed"}"
-            _state.update {
-                it.copy(
-                    isListeningForCommand = false,
-                    statusText = "Listening (${currentSettings.wakePhraseList().firstOrNull() ?: "Arise"})",
-                    lastAction = errSummary
-                )
-            }
-            updateNotification(errSummary)
-        }
     }
 
     private fun createAudioRecord(): AudioRecord? {
@@ -676,7 +607,6 @@ class VoiceGuardService : Service() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        // Survive swipe-away from Recent Apps by scheduling an immediate foreground restart
         if (settingsStore.settings.value.guardEnabled) {
             try {
                 val restartIntent = Intent(applicationContext, VoiceGuardService::class.java).apply {

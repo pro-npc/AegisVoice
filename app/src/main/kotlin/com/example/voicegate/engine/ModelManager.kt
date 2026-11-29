@@ -9,22 +9,15 @@ import java.io.FileOutputStream
  * Manages ONNX model extraction and sherpa-onnx engine instantiation:
  * - CAM++ Speaker Embedding Extractor
  * - Silero VAD
- * - Streaming Zipformer English ASR (OnlineRecognizer with hotword boosting)
+ * - Offline Whisper tiny.en (int8) for accent-tolerant speech-to-text
  */
 object ModelManager {
     private const val EMBEDDING_MODEL = "3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx"
     private const val VAD_MODEL = "silero_vad.onnx"
 
-    private const val ASR_ENCODER = "asr/encoder.onnx"
-    private const val ASR_DECODER = "asr/decoder.onnx"
-    private const val ASR_JOINER = "asr/joiner.onnx"
-    private const val ASR_TOKENS = "asr/tokens.txt"
-
-    private val CORE_COMMAND_HOTWORDS = listOf(
-        "open", "unlock", "lock", "call", "flashlight", "torch",
-        "screenshot", "youtube", "whatsapp", "camera", "chrome",
-        "silent", "vibrate", "battery", "timer", "pause", "next"
-    )
+    private const val WHISPER_ENCODER = "whisper/encoder.onnx"
+    private const val WHISPER_DECODER = "whisper/decoder.onnx"
+    private const val WHISPER_TOKENS = "whisper/tokens.txt"
 
     private fun copyAsset(context: Context, assetPath: String): String {
         val outFile = File(context.filesDir, assetPath)
@@ -53,14 +46,15 @@ object ModelManager {
     fun createVad(
         context: Context,
         threshold: Float = 0.5f,
-        minSpeechDuration: Float = 0.25f
+        minSpeechDuration: Float = 0.25f,
+        minSilenceDuration: Float = 0.5f
     ): Vad {
         val modelPath = copyAsset(context, VAD_MODEL)
         val sileroConfig = SileroVadModelConfig(
             model = modelPath,
             threshold = threshold,
             minSpeechDuration = minSpeechDuration,
-            minSilenceDuration = 0.5f,
+            minSilenceDuration = minSilenceDuration,
             windowSize = 512
         )
         val vadConfig = VadModelConfig(
@@ -70,50 +64,31 @@ object ModelManager {
         return Vad(assetManager = null, config = vadConfig)
     }
 
-    fun createOnlineRecognizer(
-        context: Context,
-        wakePhrases: List<String> = listOf("Arise", "Alpha", "Arise Alpha")
-    ): OnlineRecognizer {
-        val encoder = copyAsset(context, ASR_ENCODER)
-        val decoder = copyAsset(context, ASR_DECODER)
-        val joiner = copyAsset(context, ASR_JOINER)
-        val tokens = copyAsset(context, ASR_TOKENS)
+    fun createWhisperRecognizer(context: Context): OfflineRecognizer {
+        val encoder = copyAsset(context, WHISPER_ENCODER)
+        val decoder = copyAsset(context, WHISPER_DECODER)
+        val tokens = copyAsset(context, WHISPER_TOKENS)
 
-        val tokenizer = BpeTokenizer(File(tokens), lowercase = true)
-        val allHotwords = (wakePhrases + CORE_COMMAND_HOTWORDS).distinct()
-        val hotwordsFile = tokenizer.buildHotwordsFile(
-            allHotwords,
-            File(context.filesDir, "asr/hotwords.txt")
-        )
-
-        val transducer = OnlineTransducerModelConfig(
+        val whisperConfig = OfflineWhisperModelConfig(
             encoder = encoder,
             decoder = decoder,
-            joiner = joiner
+            language = "en",
+            task = "transcribe",
+            tailPaddings = -1
         )
-        val modelConfig = OnlineModelConfig(
-            transducer = transducer,
+        val modelConfig = OfflineModelConfig(
+            whisper = whisperConfig,
             tokens = tokens,
             numThreads = 4,
             debug = false,
             provider = "cpu",
-            modelType = ""
+            modelType = "whisper"
         )
-        val endpointConfig = EndpointConfig(
-            rule1 = EndpointRule(mustContainNonSilence = false, minTrailingSilence = 2.4f, minUtteranceLength = 0.0f),
-            rule2 = EndpointRule(mustContainNonSilence = true, minTrailingSilence = 0.9f, minUtteranceLength = 0.0f),
-            rule3 = EndpointRule(mustContainNonSilence = false, minTrailingSilence = 0.0f, minUtteranceLength = 12.0f)
-        )
-        val recConfig = OnlineRecognizerConfig(
+        val recConfig = OfflineRecognizerConfig(
             featConfig = FeatureConfig(sampleRate = 16000, featureDim = 80),
             modelConfig = modelConfig,
-            endpointConfig = endpointConfig,
-            enableEndpoint = true,
-            decodingMethod = "modified_beam_search",
-            maxActivePaths = 4,
-            hotwordsFile = hotwordsFile.absolutePath,
-            hotwordsScore = 2.5f
+            decodingMethod = "greedy_search"
         )
-        return OnlineRecognizer(assetManager = null, config = recConfig)
+        return OfflineRecognizer(assetManager = null, config = recConfig)
     }
 }
